@@ -1,5 +1,7 @@
 # bark
 
+[![CI](https://github.com/mikemadden42/bark/actions/workflows/ci.yml/badge.svg)](https://github.com/mikemadden42/bark/actions/workflows/ci.yml)
+
 A Z shell port written in Blood 0.0.28, named after
 the American blood ark (*Lunarca ovalis*), a small saltwater clam of the
 Atlantic coast of the Americas.

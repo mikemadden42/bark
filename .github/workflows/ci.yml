@@ -33,7 +33,7 @@ jobs:
             sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install zsh and clang (Linux)
         if: runner.os == 'Linux'
@@ -67,7 +67,7 @@ jobs:
           zsh --version
 
       - name: Cache Blood packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/blood
           key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.host }}-${{ hashFiles('package.lock') }}
@@ -82,7 +82,7 @@ jobs:
           echo 'echo from stdin $((1 + 1))' | ./bark -f
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bark-${{ matrix.host }}
           path: bark
