@@ -1,0 +1,1694 @@
+// subst.blood — word expansion, after zsh's Src/subst.c.
+//
+// A raw word is walked once.  Text from quotes and from substitutions is
+// appended *escaped* (a backslash before every special character), plain
+// source text is appended as is.  That one encoding then drives brace
+// expansion, globbing and quote removal, the way zsh's tokenised strings
+// separate "active" characters from quoted ones.
+//
+// zsh semantics: unquoted parameter expansions are not word-split (unless
+// SH_WORD_SPLIT or ${=x}); command substitutions are split on IFS; arrays
+// expand to one word per element; unquoted empty words disappear.
+namespace bark
+
+pub struct Field {
+    pub text: str      // escaped
+    pub quoted: bool
+}
+
+/// What a substitution produced: its words, and whether an array result
+/// must stay separate words even inside double quotes ("$@", ${a[@]}).
+priv struct Sub {
+    words: Vec<str>
+    array: bool
+    at: bool
+}
+
+priv struct Acc {
+    fields: Vec<Field>
+    cur: std.bytes.Bytes
+    quoted: bool
+    started: bool
+}
+
+/// How a word is being expanded.
+@derive(Copy)
+pub struct XCtx {
+    pub split: bool     // arrays and $(...) may produce several words
+    pub tilde: bool
+    pub assign: bool    // tilde after '=' and ':' too
+    pub glob_subst: bool
+}
+
+priv fn Acc.new() -> Acc {
+    Acc { fields: [], cur: std.bytes.Bytes.new(), quoted: false, started: false }
+}
+
+pub fn push_escaped(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 128 && !std.text.is_ascii_alnum(c) && c != '_' && c != '.' && c != '-' && c != '/' && c != '+' && c != '@' && c != '%' {
+            b.push_byte('\\')
+        }
+        b.push_byte(c)
+    }
+}
+
+/// Start a new field (when a substitution yields several words).
+priv fn Acc.break_field(mut acc: Acc) {
+    let text = bytes_to_str(acc.cur.view_of())
+    acc.fields.push(Field { text, quoted: acc.quoted })
+    acc.cur.clear()
+}
+
+/// Append substitution result words.  Unquoted, empty elements drop out.
+priv fn Acc.emit(mut acc: Acc, words: Vec<str>, escape: bool) {
+    let first = true
+    for w in words {
+        if !first { acc.break_field() }
+        first = false
+        if escape { push_escaped(mut acc.cur, w) } else { acc.cur.push_str(w) }
+        acc.started = true
+    }
+}
+
+priv fn Acc.finish(mut acc: Acc) -> Vec<Field> {
+    let text = bytes_to_str(acc.cur.view_of())
+    acc.fields.push(Field { text, quoted: acc.quoted })
+    std.mem.take(mut acc.fields)
+}
+
+/// Split `s` on IFS: IFS white space collapses and trims, other IFS
+/// characters each end a field.
+pub fn ifs_split(s: str, ifs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let have = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let is_ifs = c < 128 && ifs.contains(sub(s, i, i + 1))
+        if is_ifs {
+            let ws = c == ' ' || c == '\t' || c == '\n'
+            if ws {
+                if have {
+                    out.push(bytes_to_str(cur.view_of()))
+                    cur.clear()
+                    have = false
+                }
+            } else {
+                out.push(bytes_to_str(cur.view_of()))
+                cur.clear()
+                have = false
+            }
+        } else {
+            cur.push_byte(c)
+            have = true
+        }
+        i += 1
+    }
+    if have { out.push(bytes_to_str(cur.view_of())) }
+    out
+}
+
+priv fn Shell.ifs(sh: Shell) -> str needs { Sys } {
+    if sh.is_set("IFS") { sh.get("IFS") } else { " \t\n" }
+}
+
+/// Decode $'...' and print/echo escapes.  `echo_mode` treats \c as "stop
+/// output" (reported through the bool) and \0NNN as octal.
+pub fn decode_escapes(s: str, echo_mode: bool) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '\\' || i + 1 >= s.len() {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let n = s.byte(i + 1)
+        i += 2
+        if n == 'n' { out.push_byte('\n') }
+        else if n == 't' { out.push_byte('\t') }
+        else if n == 'r' { out.push_byte('\r') }
+        else if n == 'a' { out.push_byte(7) }
+        else if n == 'b' { out.push_byte(8) }
+        else if n == 'e' || n == 'E' { out.push_byte(27) }
+        else if n == 'f' { out.push_byte(12) }
+        else if n == 'v' { out.push_byte(11) }
+        else if n == '\\' { out.push_byte('\\') }
+        else if n == '\'' && !echo_mode { out.push_byte('\'') }
+        else if n == '"' && !echo_mode { out.push_byte('"') }
+        else if n == 'c' && echo_mode { return (bytes_to_str(out.view_of()), true) }
+        else if n == 'c' && i < s.len() {
+            out.push_byte(s.byte(i) & 31)
+            i += 1
+        }
+        else if n >= '0' && n <= '7' {
+            let v: u64 = (n - '0').to_u64()
+            let max_digits: u64 = if echo_mode && n == '0' { 3 } else { 2 }
+            let k: u64 = 0
+            while k < max_digits && i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '7' {
+                v = v * 8 + (s.byte(i) - '0').to_u64()
+                i += 1
+                k += 1
+            }
+            out.push_byte((v & 255).to_u8())
+        }
+        else if n == 'x' || n == 'u' || n == 'U' {
+            let max: u64 = if n == 'x' { 2 } else if n == 'u' { 4 } else { 8 }
+            let v: u64 = 0
+            let k: u64 = 0
+            while k < max && i < s.len() && std.text.is_ascii_hexdigit(s.byte(i)) {
+                v = v * 16 + digit_value(s.byte(i))
+                i += 1
+                k += 1
+            }
+            if k == 0 {
+                out.push_byte('\\')
+                out.push_byte(n)
+            } else if n == 'x' {
+                out.push_byte(v.to_u8())
+            } else {
+                out.push_str(std.text.from_scalar(v.to_u32()))
+            }
+        }
+        else {
+            out.push_byte('\\')
+            out.push_byte(n)
+        }
+    }
+    (bytes_to_str(out.view_of()), false)
+}
+
+// ---------- tilde ----------
+
+/// Expand the tilde prefix `t` (text after '~' up to '/' or end).
+priv fn tilde_value(mut sh: Shell, t: str) -> Option<str> needs { Sys } {
+    if t == "" { return .Some(sh.home()) }
+    if t == "+" { return .Some(sh.get("PWD")) }
+    if t == "-" { return .Some(sh.get("OLDPWD")) }
+    let first = t.byte(0)
+    let digits = if first == '+' || first == '-' { sub(t, 1, t.len()) } else { t.clone() }
+    if digits.len() > 0 && std.text.is_ascii_digit(digits.byte(0)) {
+        let n = std.num.parse_u64(digits) ?? 0
+        let stack: Vec<str> = [sh.get("PWD")]
+        for d in sh.dirstack { stack.push(d.clone()) }
+        let idx = if first == '-' { if n < stack.len() { stack.len() - 1 - n } else { stack.len() } } else { n }
+        if idx < stack.len() { return .Some(stack[idx].clone()) }
+        return .None
+    }
+    if is_ident(t) || t.contains(".") || t.contains("-") {
+        // a named directory (hash -d) or a user
+        if sh.find_var("BARK_NAMED_DIR_$t") is .Some(v) { return .Some(value_scalar(v.value)) }
+        return user_home(t)
+    }
+    .None
+}
+
+// ---------- brace expansion ----------
+
+priv fn find_close_brace(s: str, open: u64) -> u64 {
+    let d: u64 = 0
+    let i = open
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' { d += 1 }
+        if c == '}' {
+            d -= 1
+            if d == 0 { return i }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Top-level unescaped commas in s[a..b].
+priv fn brace_commas(s: str, a: u64, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let d: u64 = 0
+    let i = a
+    while i < b {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' { d += 1 }
+        if c == '}' && d > 0 { d -= 1 }
+        if c == ',' && d == 0 { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+/// {a..b[..step]} sequences: numbers (with zero padding) or characters.
+priv fn brace_sequence(body: str) -> Option<Vec<str>> {
+    let parts = body.split("..")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let a = parts[0].clone()
+    let b = parts[1].clone()
+    let step: i64 = 1
+    if parts.len() == 3 {
+        step = std.num.parse_i64(parts[2]) ?? 0
+        if step == 0 { return .None }
+        if step < 0 { step = 0 - step }
+    }
+    let na = parse_i64_opt(a)
+    let nb = parse_i64_opt(b)
+    if na is .Some(x) && nb is .Some(y) {
+        let width: u64 = 0
+        let pad = (a.len() > 1 && (a.byte(0) == '0' || (a.byte(0) == '-' && a.byte(1) == '0'))) || (b.len() > 1 && (b.byte(0) == '0' || (b.byte(0) == '-' && b.byte(1) == '0')))
+        if pad { width = std.num.max(a.len(), b.len()) }
+        let out: Vec<str> = []
+        let v = x
+        while (x <= y && v <= y) || (x > y && v >= y) {
+            let s = "${if v < 0 { 0 - v } else { v }}"
+            let neg = v < 0
+            let total = s.len() + if neg { 1 } else { 0 }
+            let t = if neg { "-" } else { "" }
+            while total < width {
+                t.push("0")
+                total += 1
+            }
+            t.push(s)
+            out.push(t)
+            if out.len() > 100000 { break }
+            v = if x <= y { v + step } else { v - step }
+        }
+        return .Some(out)
+    }
+    if a.len() == 1 && b.len() == 1 && a.byte(0) < 128 && b.byte(0) < 128 {
+        let x = a.byte(0).to_i64()
+        let y = b.byte(0).to_i64()
+        let out: Vec<str> = []
+        let v = x
+        while (x <= y && v <= y) || (x > y && v >= y) {
+            let ch: u8 = v.to_u8() & 127
+            let t = ""
+            t.push_byte(ch)
+            out.push(escape_pattern(t))
+            v = if x <= y { v + step } else { v - step }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Brace-expand an escaped field.
+pub fn brace_expand(s: str) -> Vec<str> {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' {
+            let close = find_close_brace(s, i)
+            if close > i + 1 {
+                let body = sub(s, i + 1, close)
+                let alts: Vec<str> = []
+                let commas = brace_commas(s, i + 1, close)
+                if commas.len() > 0 {
+                    let a = i + 1
+                    for k in commas {
+                        alts.push(sub(s, a, k))
+                        a = k + 1
+                    }
+                    alts.push(sub(s, a, close))
+                } else if brace_sequence(body) is .Some(seq) {
+                    alts = seq
+                } else {
+                    i += 1
+                    continue
+                }
+                let pre = sub(s, 0, i)
+                let post = sub(s, close + 1, s.len())
+                let out: Vec<str> = []
+                for alt in alts {
+                    let t = pre.clone()
+                    t.push(alt)
+                    t.push(post)
+                    for x in brace_expand(t) { out.push(x.clone()) }
+                }
+                return out
+            }
+        }
+        i += 1
+    }
+    [s.clone()]
+}
+
+// ---------- the walk ----------
+
+priv fn walk(mut sh: Shell, mut acc: Acc, w: str, start: u64, end: u64, in_dq: bool, ctx: XCtx) needs { Sys } {
+    let i = start
+    while i < end && !sh.errflag {
+        let c = w.byte(i)
+        if in_dq {
+            if c == '\\' && i + 1 < end {
+                let n = w.byte(i + 1)
+                if n == '$' || n == '`' || n == '"' || n == '\\' {
+                    acc.cur.push_byte('\\')
+                    acc.cur.push_byte(n)
+                    i += 2
+                    continue
+                }
+                if n == '\n' {
+                    i += 2
+                    continue
+                }
+            }
+            if c == '$' || c == '`' {
+                i = subst_at(mut sh, mut acc, w, i, end, true, ctx)
+                continue
+            }
+            if c < 128 && !std.text.is_ascii_alnum(c) { acc.cur.push_byte('\\') }
+            acc.cur.push_byte(c)
+            acc.started = true
+            i += 1
+            continue
+        }
+        if c == '\\' {
+            if i + 1 < end && w.byte(i + 1) == '\n' {
+                i += 2
+                continue
+            }
+            if i + 1 < end {
+                acc.cur.push_byte('\\')
+                acc.cur.push_byte(w.byte(i + 1))
+                acc.quoted = true
+                acc.started = true
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if c == '\'' {
+            let j = scan_squote(w, i + 1) ?? end
+            let content = sub(w, i + 1, if j > i + 1 { j - 1 } else { j })
+            push_escaped(mut acc.cur, content)
+            acc.quoted = true
+            acc.started = true
+            i = j
+            continue
+        }
+        if c == '"' {
+            let j = scan_dquote(w, i + 1) ?? end
+            let before = acc.fields.len()
+            let before_len = acc.cur.len()
+            walk(mut sh, mut acc, w, i + 1, if j > i + 1 { j - 1 } else { j }, true, ctx)
+            // "$@" with no parameters vanishes; anything else quotes
+            let only_at = j - i - 2 >= 2 && is_at_expansion(sub(w, i + 1, j - 1))
+            if !(only_at && acc.fields.len() == before && acc.cur.len() == before_len) {
+                acc.quoted = true
+            }
+            acc.started = true
+            i = j
+            continue
+        }
+        if c == '$' || c == '`' {
+            i = subst_at(mut sh, mut acc, w, i, end, false, ctx)
+            continue
+        }
+        if c == '~' && ctx.tilde && (i == start || (ctx.assign && i > start && (w.byte(i - 1) == '=' || w.byte(i - 1) == ':'))) {
+            let j = i + 1
+            while j < end && w.byte(j) != '/' && !(ctx.assign && w.byte(j) == ':') && is_tilde_char(w.byte(j)) { j += 1 }
+            let stop_ok = j >= end || w.byte(j) == '/' || (ctx.assign && w.byte(j) == ':')
+            if stop_ok {
+                let t = sub(w, i + 1, j)
+                if tilde_value(mut sh, t) is .Some(v) {
+                    push_escaped(mut acc.cur, v)
+                    acc.started = true
+                    i = j
+                    continue
+                }
+                if t != "" {
+                    sh.error("no such user or named directory: $t")
+                    sh.errflag = true
+                    return
+                }
+            }
+        }
+        if (c == '<' || c == '>') && i == start && i + 1 < end && w.byte(i + 1) == '(' {
+            let j = scan_parens(w, i + 2) ?? end
+            let text = sub(w, i + 2, if j > i + 2 { j - 1 } else { j })
+            let path = proc_subst(mut sh, text, c == '>')
+            push_escaped(mut acc.cur, path)
+            acc.started = true
+            i = j
+            continue
+        }
+        if c == '=' && i == start && ctx.split && i + 1 < end {
+            if w.byte(i + 1) == '(' {
+                let j = scan_parens(w, i + 2) ?? end
+                let text = sub(w, i + 2, if j > i + 2 { j - 1 } else { j })
+                let path = temp_subst(mut sh, text)
+                push_escaped(mut acc.cur, path)
+                acc.started = true
+                i = j
+                continue
+            }
+            let j = i + 1
+            while j < end && is_name_char_or_dash(w.byte(j)) { j += 1 }
+            if j > i + 1 && j == end {
+                let name = sub(w, i + 1, j)
+                if find_in_path(sh, name) is .Some(p) {
+                    push_escaped(mut acc.cur, p)
+                    acc.started = true
+                    i = j
+                    continue
+                }
+                sh.error("$name not found")
+                sh.errflag = true
+                return
+            }
+        }
+        acc.cur.push_byte(c)
+        acc.started = true
+        i += 1
+    }
+}
+
+priv fn is_tilde_char(c: u8) -> bool {
+    is_name_char(c) || c == '+' || c == '-' || c == '.' || c >= 128
+}
+
+priv fn is_name_char_or_dash(c: u8) -> bool { is_name_char(c) || c == '-' || c == '.' || c == '+' }
+
+/// True when quoted text is just "$@", "${@}", "${name[@]}" or similar.
+priv fn is_at_expansion(s: str) -> bool {
+    if s == "$$@" || s == "$${@}" { return true }
+    s.starts_with("$${") && s.ends_with("[@]}") && !s.contains(" ")
+}
+
+/// Handle a '$' or '`' at w[i]; returns the index after it.
+priv fn subst_at(mut sh: Shell, mut acc: Acc, w: str, i: u64, end: u64, in_dq: bool, ctx: XCtx) -> u64 needs { Sys } {
+    let c = w.byte(i)
+    if c == '`' {
+        let j = scan_bquote(w, i + 1) ?? end
+        let raw = sub(w, i + 1, if j > i + 1 { j - 1 } else { j })
+        // inside backquotes, \` \\ and \$ lose their backslash
+        let text = raw.replace("\\`", "`").replace("\\$", "$").replace("\\\\", "\\")
+        let out = run_cmd_subst(mut sh, text)
+        emit_cmd_output(mut sh, mut acc, out, in_dq, ctx)
+        return j
+    }
+    if i + 1 >= end {
+        acc.cur.push_byte('$')
+        acc.started = true
+        return i + 1
+    }
+    let n = w.byte(i + 1)
+    if n == '(' {
+        let j = scan_parens(w, i + 2) ?? end
+        if i + 2 < end && w.byte(i + 2) == '(' && j >= 2 && w.byte(j - 2) == ')' && is_arith_parens(w, i + 2, j) {
+            let expr = sub(w, i + 3, j - 2)
+            let text = expand_arith_text(mut sh, expr)
+            let (base, plain, body) = arith_output_base(text)
+            let v = arith_num(mut sh, body)
+            push_escaped(mut acc.cur, if base == 10 { v.show() } else { format_base(v.to_i64(), base, plain) })
+            acc.started = true
+            return j
+        }
+        let text = sub(w, i + 2, if j > i + 2 { j - 1 } else { j })
+        let out = run_cmd_subst(mut sh, text)
+        emit_cmd_output(mut sh, mut acc, out, in_dq, ctx)
+        return j
+    }
+    if n == '[' {
+        let j = scan_dollar(w, i) ?? end
+        let expr = sub(w, i + 2, j - 1)
+        let text = expand_arith_text(mut sh, expr)
+        let v = arith_num(mut sh, text)
+        push_escaped(mut acc.cur, v.show())
+        acc.started = true
+        return j
+    }
+    if n == '{' {
+        let j = if in_dq { scan_braces_dq(w, i + 2) ?? end } else { scan_braces(w, i + 2) ?? end }
+        let body = sub(w, i + 2, if j > i + 2 { j - 1 } else { j })
+        let s = expand_param(mut sh, body, in_dq)
+        emit_param(mut sh, mut acc, s, in_dq, ctx, body)
+        return j
+    }
+    if n == '\'' && !in_dq {
+        let j = scan_ansi(w, i + 2) ?? end
+        let raw = sub(w, i + 2, if j > i + 2 { j - 1 } else { j })
+        let (dec, _) = decode_escapes(raw, false)
+        push_escaped(mut acc.cur, dec)
+        acc.quoted = true
+        acc.started = true
+        return j
+    }
+    if n == '"' && !in_dq {
+        let j = scan_dquote(w, i + 2) ?? end
+        walk(mut sh, mut acc, w, i + 2, if j > i + 2 { j - 1 } else { j }, true, ctx)
+        acc.quoted = true
+        acc.started = true
+        return j
+    }
+    if std.text.is_ascii_digit(n) {
+        let s = expand_param(mut sh, sub(w, i + 1, i + 2), in_dq)
+        emit_param(mut sh, mut acc, s, in_dq, ctx, "")
+        return i + 2
+    }
+    if is_name_start(n) {
+        let j = i + 1
+        while j < end && is_name_char(w.byte(j)) { j += 1 }
+        if j < end && w.byte(j) == '[' && !sh.opt("ksharrays") {
+            let k = j
+            let d: u64 = 0
+            while k < end {
+                if w.byte(k) == '[' { d += 1 }
+                if w.byte(k) == ']' {
+                    d -= 1
+                    if d == 0 { break }
+                }
+                k += 1
+            }
+            if k < end { j = k + 1 }
+        }
+        let body = sub(w, i + 1, j)
+        let s = expand_param(mut sh, body, in_dq)
+        emit_param(mut sh, mut acc, s, in_dq, ctx, body)
+        return j
+    }
+    // $#name is ${#name}
+    if n == '#' && i + 2 < end && (is_name_start(w.byte(i + 2)) || w.byte(i + 2) == '*' || w.byte(i + 2) == '@') {
+        let j = i + 3
+        if is_name_start(w.byte(i + 2)) {
+            while j < end && is_name_char(w.byte(j)) { j += 1 }
+        }
+        let body = sub(w, i + 1, j)
+        let s = expand_param(mut sh, body, in_dq)
+        emit_param(mut sh, mut acc, s, in_dq, ctx, body)
+        return j
+    }
+    if n == '?' || n == '$' || n == '#' || n == '*' || n == '@' || n == '!' || n == '-' || n == '_' {
+        let body = sub(w, i + 1, i + 2)
+        let s = expand_param(mut sh, body, in_dq)
+        emit_param(mut sh, mut acc, s, in_dq, ctx, body)
+        return i + 2
+    }
+    acc.cur.push_byte('$')
+    acc.started = true
+    i + 1
+}
+
+/// True when the parens at [open, end) are "((...))" with the inner pair
+/// matching, i.e. arithmetic rather than a nested subshell.
+priv fn is_arith_parens(w: str, open: u64, end: u64) -> bool {
+    let inner_end = scan_parens(w, open + 1) ?? 0
+    inner_end == end - 1
+}
+
+/// Output of $(...) / `...`: trailing newlines removed; split on IFS
+/// when unquoted.
+priv fn emit_cmd_output(mut sh: Shell, mut acc: Acc, out: str, in_dq: bool, ctx: XCtx) needs { Sys } {
+    let t = out.clone()
+    while t.len() > 0 && t.byte(t.len() - 1) == '\n' { t = sub(t, 0, t.len() - 1) }
+    if in_dq || !ctx.split {
+        push_escaped(mut acc.cur, t)
+        acc.started = true
+        return
+    }
+    let words = ifs_split(t, sh.ifs())
+    acc.emit(words, !sh.opt("globsubst"))
+}
+
+priv fn emit_param(mut sh: Shell, mut acc: Acc, s: Sub, in_dq: bool, ctx: XCtx, body: str) needs { Sys } {
+    let escape = !(sh.opt("globsubst") || body.starts_with("~") || body.starts_with("(~") || ctx.glob_subst)
+    if in_dq {
+        if s.at {
+            acc.emit(s.words, true)
+        } else {
+            let sep = sub(sh.ifs(), 0, 1)
+            push_escaped(mut acc.cur, std.text.join(s.words, sep))
+            acc.started = true
+        }
+        return
+    }
+    if !ctx.split {
+        acc.cur.push_str(if escape { escape_pattern(std.text.join(s.words, " ")) } else { std.text.join(s.words, " ") })
+        acc.started = true
+        return
+    }
+    let words: Vec<str> = []
+    let wsplit = sh.opt("shwordsplit") || body.starts_with("=") || body.starts_with("(=")
+    for x in s.words {
+        if wsplit {
+            for y in ifs_split(x, sh.ifs()) { words.push(y.clone()) }
+        } else if s.array {
+            if x.len() > 0 { words.push(x.clone()) }
+        } else {
+            words.push(x.clone())
+        }
+    }
+    acc.emit(words, escape)
+}
+
+/// $-expand arithmetic text (variables inside are resolved by math).
+pub fn expand_arith_text(mut sh: Shell, expr: str) -> str needs { Sys } {
+    if !expr.contains("$") && !expr.contains("`") { return expr.clone() }
+    let acc = Acc.new()
+    walk(mut sh, mut acc, expr, 0, expr.len(), true, XCtx { split: false, tilde: false, assign: false, glob_subst: false })
+    let f = acc.finish()
+    if f.len() == 0 { return "" }
+    unescape(f[0].text)
+}
+
+// ---------- ${...} ----------
+
+priv fn closing_delim(d: u8) -> u8 {
+    if d == '(' { return ')' }
+    if d == '[' { return ']' }
+    if d == '{' { return '}' }
+    if d == '<' { return '>' }
+    d
+}
+
+priv struct PFlags {
+    letters: str
+    join: Option<str>
+    split: Option<str>
+    pad_left: Option<str>
+    pad_right: Option<str>
+}
+
+priv fn PFlags.has(f: PFlags, c: u8) -> bool {
+    for i in 0..f.letters.len() {
+        if f.letters.byte(i) == c { return true }
+    }
+    false
+}
+
+/// Expand the text of a ${...} operator argument to words.
+priv fn expand_arg(mut sh: Shell, text: str, in_dq: bool) -> Vec<str> needs { Sys } {
+    let acc = Acc.new()
+    walk(mut sh, mut acc, text, 0, text.len(), in_dq, XCtx { split: true, tilde: true, assign: false, glob_subst: false })
+    let out: Vec<str> = []
+    for f in acc.finish() {
+        let t = unescape(f.text)
+        if t.len() > 0 || f.quoted || in_dq { out.push(t) }
+    }
+    out
+}
+
+/// Expand pattern text, keeping quoted parts escaped.
+pub fn expand_pattern(mut sh: Shell, text: str) -> str needs { Sys } {
+    let acc = Acc.new()
+    walk(mut sh, mut acc, text, 0, text.len(), false, XCtx { split: false, tilde: true, assign: false, glob_subst: false })
+    let f = acc.finish()
+    if f.len() == 0 { return "" }
+    f[0].text.clone()
+}
+
+/// Find the end of a subscript starting at body[i] == '['.
+priv fn subscript_end(body: str, i: u64) -> u64 {
+    let d: u64 = 0
+    let k = i
+    while k < body.len() {
+        let c = body.byte(k)
+        if c == '\\' {
+            k += 2
+            continue
+        }
+        if c == '[' { d += 1 }
+        if c == ']' {
+            d -= 1
+            if d == 0 { return k }
+        }
+        k += 1
+    }
+    body.len()
+}
+
+/// Resolve a 1-based (negative from the end) index into a length-n
+/// sequence; returns a 0-based position, possibly out of range.
+priv fn norm_index(i: i64, n: u64) -> i64 {
+    if i < 0 { n.to_i64() + i } else { i - 1 }
+}
+
+/// Apply a subscript to a value.  Returns the new value and whether the
+/// result is an "@" array.
+priv fn apply_subscript(mut sh: Shell, v: Value, subs: str, flags: PFlags) -> (Option<Value>, bool) needs { Sys } {
+    if subs == "@" || subs == "*" {
+        let at = subs == "@"
+        return match v {
+            .Assoc(m) => {
+                let items: Vec<str> = []
+                if flags.has('k') && flags.has('v') {
+                    m.for_each { k, x => items.push(k.clone()); items.push(x.clone()) }
+                } else if flags.has('k') {
+                    for k in m.keys_view() { items.push(k.clone()) }
+                } else {
+                    for x in m.values_view() { items.push(x.clone()) }
+                }
+                (.Some(.Array(items)), at)
+            }
+            .Array(a) => (.Some(.Array(a.clone())), at),
+            .Scalar(s) => (.Some(.Scalar(s.clone())), false),
+        }
+    }
+    // subscript flags: (r) (R) (i) (I) (e)
+    let sflag: u8 = 0
+    let text = subs.clone()
+    if text.len() > 2 && text.byte(0) == '(' {
+        let close = text.find(")") ?? 0
+        if close > 0 {
+            let fl = sub(text, 1, close)
+            if fl.len() > 0 { sflag = fl.byte(0) }
+            text = sub(text, close + 1, text.len())
+        }
+    }
+    match v {
+        .Assoc(m) => {
+            let key = unescape(expand_pattern(mut sh, text))
+            if sflag == 'r' || sflag == 'R' || sflag == 'i' || sflag == 'I' {
+                let pat = compile_pattern(expand_pattern(mut sh, text), sh.opt("extendedglob"))
+                let found: Option<str> = .None
+                m.for_each { k, x =>
+                    if found.is_none() {
+                        if (sflag == 'r' || sflag == 'R') && pat.matches(x) { found = .Some(x.clone()) }
+                        if (sflag == 'i' || sflag == 'I') && pat.matches(k) { found = .Some(k.clone()) }
+                    }
+                }
+                return (if found is .Some(f) { .Some(.Scalar(f)) } else { .None }, false)
+            }
+            if m.get_cloned_str(key) is .Some(x) { return (.Some(.Scalar(x)), false) }
+            (.None, false)
+        }
+        .Array(a) => {
+            if sflag == 'r' || sflag == 'R' || sflag == 'i' || sflag == 'I' {
+                let pat = compile_pattern(expand_pattern(mut sh, text), sh.opt("extendedglob"))
+                let n = a.len()
+                let k: u64 = 0
+                while k < n {
+                    let idx = if sflag == 'R' || sflag == 'I' { n - 1 - k } else { k }
+                    if pat.matches(a[idx]) {
+                        if sflag == 'r' || sflag == 'R' { return (.Some(.Scalar(a[idx].clone())), false) }
+                        return (.Some(.Scalar("${idx + 1}")), false)
+                    }
+                    k += 1
+                }
+                if sflag == 'i' { return (.Some(.Scalar("${n + 1}")), false) }
+                if sflag == 'I' { return (.Some(.Scalar("0")), false) }
+                return (.None, false)
+            }
+            let comma = top_comma(text)
+            if comma > 0 {
+                let x = arith_eval(mut sh, expand_arith_text(mut sh, sub(text, 0, comma)))
+                let y = arith_eval(mut sh, expand_arith_text(mut sh, sub(text, comma + 1, text.len())))
+                let n = a.len()
+                let s = norm_index(if x == 0 { 1 } else { x }, n)
+                let e = norm_index(y, n)
+                let out: Vec<str> = []
+                let k = std.num.max(s, 0)
+                while k <= e && k < n.to_i64() {
+                    out.push(a[k.to_u64()].clone())
+                    k += 1
+                }
+                return (.Some(.Array(out)), false)
+            }
+            let x = arith_eval(mut sh, expand_arith_text(mut sh, text))
+            if x == 0 { return (.None, false) }
+            let k = norm_index(x, a.len())
+            if k < 0 || k >= a.len().to_i64() { return (.None, false) }
+            (.Some(.Scalar(a[k.to_u64()].clone())), false)
+        }
+        .Scalar(s) => {
+            let chars: Vec<str> = []
+            for ch in s.chars() { chars.push(std.text.from_scalar(ch)) }
+            if sflag == 'i' || sflag == 'r' {
+                let pat = compile_pattern(expand_pattern(mut sh, text), sh.opt("extendedglob"))
+                for k in 0..chars.len() {
+                    if pat.matches(chars[k]) {
+                        if sflag == 'i' { return (.Some(.Scalar("${k + 1}")), false) }
+                        return (.Some(.Scalar(chars[k].clone())), false)
+                    }
+                }
+                return (.None, false)
+            }
+            let comma = top_comma(text)
+            let n = chars.len()
+            let (s0, e0) = if comma > 0 {
+                let x = arith_eval(mut sh, expand_arith_text(mut sh, sub(text, 0, comma)))
+                let y = arith_eval(mut sh, expand_arith_text(mut sh, sub(text, comma + 1, text.len())))
+                (norm_index(if x == 0 { 1 } else { x }, n), norm_index(y, n))
+            } else {
+                let x = arith_eval(mut sh, expand_arith_text(mut sh, text))
+                let k = norm_index(x, n)
+                (k, k)
+            }
+            let out = ""
+            let k = std.num.max(s0, 0)
+            while k <= e0 && k < n.to_i64() {
+                out.push(chars[k.to_u64()])
+                k += 1
+            }
+            (.Some(.Scalar(out)), false)
+        }
+    }
+}
+
+priv fn top_comma(s: str) -> u64 {
+    let d: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' || c == '[' { d += 1 }
+        if (c == ')' || c == ']') && d > 0 { d -= 1 }
+        if c == ',' && d == 0 { return i }
+    }
+    0
+}
+
+/// Apply history-style modifiers (:h :t :r :e :l :u :q :Q :a :s/x/y/).
+pub fn apply_modifiers(mut sh: Shell, v: str, mods: str) -> str needs { Sys } {
+    let out = v.clone()
+    let i: u64 = 0
+    while i < mods.len() {
+        let c = mods.byte(i)
+        if c == ':' {
+            i += 1
+            continue
+        }
+        let global = false
+        if c == 'g' && i + 1 < mods.len() {
+            global = true
+            i += 1
+        }
+        let m = mods.byte(i)
+        i += 1
+        if m == 'h' {
+            let k = out.rfind("/") ?? std.u64.MAX
+            if k == std.u64.MAX { out = "." } else if k == 0 { out = "/" } else { out = sub(out, 0, k) }
+        } else if m == 't' {
+            let k = out.rfind("/") ?? std.u64.MAX
+            if k != std.u64.MAX { out = sub(out, k + 1, out.len()) }
+        } else if m == 'r' {
+            let k = out.rfind(".") ?? std.u64.MAX
+            let slash = out.rfind("/") ?? 0
+            if k != std.u64.MAX && (k > slash || !out.contains("/")) { out = sub(out, 0, k) }
+        } else if m == 'e' {
+            let k = out.rfind(".") ?? std.u64.MAX
+            let slash = out.rfind("/") ?? 0
+            if k != std.u64.MAX && (k > slash || !out.contains("/")) { out = sub(out, k + 1, out.len()) } else { out = "" }
+        } else if m == 'l' {
+            out = std.text.lower(out)
+        } else if m == 'u' {
+            out = std.text.upper(out)
+        } else if m == 'q' {
+            out = shell_quote(out)
+        } else if m == 'Q' {
+            out = unquote(out)
+        } else if m == 'a' || m == 'A' {
+            if !out.starts_with("/") { out = std.path.join(sh.get("PWD"), out) }
+            out = std.path.normalize(out)
+        } else if m == 's' || m == '&' {
+            if m == 's' && i < mods.len() {
+                let d = mods.byte(i)
+                i += 1
+                let a = i
+                while i < mods.len() && mods.byte(i) != d { i += 1 }
+                let from = sub(mods, a, i)
+                if i < mods.len() { i += 1 }
+                let b = i
+                while i < mods.len() && mods.byte(i) != d { i += 1 }
+                let to = sub(mods, b, i)
+                if i < mods.len() { i += 1 }
+                if from.len() > 0 {
+                    if global {
+                        out = out.replace(from, to)
+                    } else if (try out.find(from)) is .Ok(k) {
+                        let t = sub(out, 0, k)
+                        t.push(to)
+                        t.push(sub(out, k + from.len(), out.len()))
+                        out = t
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Quote `s` with backslashes so it reads back as itself.
+pub fn shell_quote(s: str) -> str {
+    if s == "" { return "''" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 128 && !std.text.is_ascii_alnum(c) && c != '_' && c != '.' && c != '-' && c != '/' && c != ',' && c != '+' && c != '@' && c != '%' && c != ':' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    bytes_to_str(out.view_of())
+}
+
+/// Single-quote `s` (for typeset -p and the like).
+pub fn single_quote(s: str) -> str {
+    let simple = s.len() > 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' || c == '/' || c == ':' || c == ',' || c == '+' || c == '@' || c == '%' || c >= 128) { simple = false }
+    }
+    if simple { return s.clone() }
+    let out = "'"
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+priv fn map_values(v: Value, f: str -> str) -> Value {
+    match v {
+        .Scalar(s) => .Scalar(f(s)),
+        .Array(a) => {
+            let out: Vec<str> = []
+            for x in a { out.push(f(x)) }
+            .Array(out)
+        }
+        .Assoc(m) => {
+            let out: Vec<str> = []
+            for x in m.values_view() { out.push(f(x)) }
+            .Array(out)
+        }
+    }
+}
+
+priv fn value_words(v: Value) -> Vec<str> {
+    match v {
+        .Scalar(s) => [s.clone()],
+        .Array(a) => a.clone(),
+        .Assoc(m) => {
+            let out: Vec<str> = []
+            for x in m.values_view() { out.push(x.clone()) }
+            out
+        }
+    }
+}
+
+priv fn value_is_null(v: Option<Value>) -> bool {
+    match v {
+        .None => true,
+        .Some(.Scalar(s)) => s == "",
+        .Some(.Array(a)) => a.len() == 0,
+        .Some(.Assoc(m)) => m.len() == 0,
+    }
+}
+
+/// Cut `s` for ${x#pat} family operators.
+priv fn trim_match(s: str, pat: Pattern, op: str) -> str {
+    if op == "#" || op == "##" {
+        if match_prefix(pat, s, op == "##") is .Some(k) { return sub(s, k, s.len()) }
+        return s.clone()
+    }
+    if match_suffix(pat, s, op == "%%") is .Some(k) { return sub(s, 0, k) }
+    s.clone()
+}
+
+/// ${x/pat/repl} family.
+priv fn replace_match(s: str, pat: Pattern, repl: str, mode: str) -> str {
+    if mode == "/#" {
+        if match_prefix(pat, s, true) is .Some(k) {
+            let out = repl.clone()
+            out.push(sub(s, k, s.len()))
+            return out
+        }
+        return s.clone()
+    }
+    if mode == "/%" {
+        if match_suffix(pat, s, true) is .Some(k) {
+            let out = sub(s, 0, k)
+            out.push(repl)
+            return out
+        }
+        return s.clone()
+    }
+    let out = ""
+    let pos: u64 = 0
+    while pos <= s.len() {
+        if match_anywhere(pat, s, pos) is .Some((a, b)) {
+            out.push(sub(s, pos, a))
+            out.push(repl)
+            if b == a {
+                if a < s.len() {
+                    let w = std.num.max(1, std.text.scalar_len(s.byte(a)))
+                    out.push(sub(s, a, a + w))
+                    pos = a + w
+                } else {
+                    pos = s.len() + 1
+                }
+            } else {
+                pos = b
+            }
+            if mode != "//" {
+                if pos <= s.len() { out.push(sub(s, pos, s.len())) }
+                return out
+            }
+        } else {
+            out.push(sub(s, pos, s.len()))
+            return out
+        }
+    }
+    out
+}
+
+/// Expand the body of ${...} (or an unbraced $name / $name[sub]).
+priv fn expand_param(mut sh: Shell, body: str, in_dq: bool) -> Sub needs { Sys } {
+    let flags = PFlags { letters: "", join: .None, split: .None, pad_left: .None, pad_right: .None }
+    let i: u64 = 0
+    let n = body.len()
+    if n > 1 && body.byte(0) == '(' {
+        let j: u64 = 1
+        while j < n && body.byte(j) != ')' {
+            let f = body.byte(j)
+            if (f == 'j' || f == 's' || f == 'l' || f == 'r') && j + 1 < n {
+                let d = body.byte(j + 1)
+                let close = closing_delim(d)
+                let k = j + 2
+                while k < n && body.byte(k) != close { k += 1 }
+                let (arg0, _) = decode_escapes(sub(body, j + 2, k), false)
+                let arg = arg0.clone()
+                // (l:N::fill:) and (r:N::fill:) take a second argument
+                if (f == 'l' || f == 'r') && k + 1 < n && body.byte(k + 1) == d {
+                    let k2 = k + 2
+                    while k2 < n && body.byte(k2) != close { k2 += 1 }
+                    let (fill, _) = decode_escapes(sub(body, k + 2, k2), false)
+                    arg = arg0.concat("\u{1}").concat(fill)
+                    k = k2
+                }
+                if f == 'j' { flags.join = .Some(arg.clone()) }
+                if f == 's' { flags.split = .Some(arg.clone()) }
+                if f == 'l' { flags.pad_left = .Some(arg.clone()) }
+                if f == 'r' { flags.pad_right = .Some(arg.clone()) }
+                j = k + 1
+                continue
+            }
+            if f < 128 { flags.letters.push_byte(f) }
+            j += 1
+        }
+        i = j + 1
+    }
+    let length = false
+    let isset = false
+    let eq_split = false
+    while i < n {
+        let c = body.byte(i)
+        if c == '#' && i + 1 < n && body.byte(i + 1) != '}' && !(i + 1 < n && (body.byte(i + 1) == ':' || body.byte(i + 1) == '-' || body.byte(i + 1) == '=' || body.byte(i + 1) == '?')) {
+            length = true
+            i += 1
+        } else if c == '+' && i + 1 < n {
+            isset = true
+            i += 1
+        } else if (c == '^' || c == '=' || c == '~') && i + 1 < n {
+            if c == '=' { eq_split = true }
+            i += 1
+        } else {
+            break
+        }
+    }
+    // the parameter name, or a nested substitution
+    let name = ""
+    let val: Option<Value> = .None
+    let nested = false
+    if i < n && body.byte(i) == '"' {
+        let e = scan_dquote(body, i + 1) ?? n
+        let inner_text = sub(body, i + 1, if e > i + 1 { e - 1 } else { e })
+        let acc0 = Acc.new()
+        walk(mut sh, mut acc0, inner_text, 0, inner_text.len(), true, XCtx { split: true, tilde: false, assign: false, glob_subst: false })
+        let fields0 = acc0.finish()
+        let joined: Vec<str> = []
+        for f in fields0 { joined.push(unescape(f.text)) }
+        val = .Some(.Scalar(std.text.join(joined, " ")))
+        nested = true
+        i = e
+    } else if i + 1 < n && body.byte(i) == '$' && (body.byte(i + 1) == '{' || body.byte(i + 1) == '(' || body.byte(i + 1) == '[' || is_name_start(body.byte(i + 1))) {
+        let e = scan_dollar(body, i) ?? n
+        let inner = sub(body, i, e)
+        let acc = Acc.new()
+        // an inner ${=...} splits even inside the outer substitution
+        let inner_split = inner.starts_with("$${=") || inner.starts_with("$${(=")
+        walk(mut sh, mut acc, inner, 0, inner.len(), !inner_split, XCtx { split: true, tilde: false, assign: false, glob_subst: false })
+        let fields = acc.finish()
+        let words: Vec<str> = []
+        for f in fields { words.push(unescape(f.text)) }
+        // a nested array expansion with several words stays an array
+        val = if words.len() == 1 && !inner.contains("[@]") && !inner.contains("(@") && !inner.contains("(f)") && !inner.contains("(s") { .Some(.Scalar(words[0].clone())) } else { .Some(.Array(words)) }
+        nested = true
+        i = e
+    } else {
+        let st = i
+        if i < n && std.text.is_ascii_digit(body.byte(i)) {
+            while i < n && std.text.is_ascii_digit(body.byte(i)) { i += 1 }
+        } else if i < n && is_name_start(body.byte(i)) {
+            while i < n && is_name_char(body.byte(i)) { i += 1 }
+        } else if i < n && (body.byte(i) == '?' || body.byte(i) == '$' || body.byte(i) == '#' || body.byte(i) == '*' || body.byte(i) == '@' || body.byte(i) == '!' || body.byte(i) == '-' || body.byte(i) == '_') {
+            i += 1
+        }
+        name = sub(body, st, i)
+        // ${:-word} and friends: an empty name is an unset parameter
+        let empty_ok = name == "" && i < n && (body.byte(i) == ':' || body.byte(i) == '-' || body.byte(i) == '+' || body.byte(i) == '=')
+        if empty_ok {
+            nested = true
+        } else if name == "" {
+            sh.error("bad substitution")
+            sh.errflag = true
+            return Sub { words: [], array: false, at: false }
+        }
+        if !empty_ok { val = sh.get_value(name) }
+    }
+    if flags.has('P') {
+        let target = if val is .Some(v) { value_scalar(v) } else { "" }
+        name = target.clone()
+        val = sh.get_value(target)
+    }
+    let at = (name == "@" && in_dq) || flags.has('@')
+    if i < n && body.byte(i) == '[' {
+        let e = subscript_end(body, i)
+        let subs = sub(body, i + 1, e)
+        i = e + 1
+        if val is .Some(v) {
+            let (nv, sat) = apply_subscript(mut sh, v, subs, flags)
+            val = nv
+            if sat { at = true }
+        }
+    }
+    if name == "*" { at = false }
+    if isset {
+        let set = val.is_some()
+        return Sub { words: [if set { "1" } else { "0" }], array: false, at: false }
+    }
+    let rest = sub(body, i, n)
+    // operators
+    if rest != "" {
+        let colon = rest.byte(0) == ':'
+        let r = if colon { sub(rest, 1, rest.len()) } else { rest.clone() }
+        let op: u8 = if r.len() > 0 { r.byte(0) } else { 0 }
+        if (op == '-' || op == '=' || op == '+' || op == '?') && !(colon && op == '-' && r.len() > 1 && std.text.is_ascii_digit(r.byte(1)) && false) {
+            let null = if colon { value_is_null(val) } else { val.is_none() }
+            let arg = sub(r, 1, r.len())
+            if op == ':' { arg = sub(arg, 1, arg.len()) }
+            if op == '-' {
+                if null { return Sub { words: expand_arg(mut sh, arg, in_dq), array: false, at: false } }
+            } else if op == '=' {
+                if null {
+                    let words = expand_arg(mut sh, arg, in_dq)
+                    let v = std.text.join(words, " ")
+                    if name != "" { let _ = sh.set(name, v) }
+                    return Sub { words: [v], array: false, at: false }
+                }
+            } else if op == '+' {
+                if !null { return Sub { words: expand_arg(mut sh, arg, in_dq), array: false, at: false } }
+                return Sub { words: [], array: true, at: false }
+            } else {
+                if null {
+                    let msg = std.text.join(expand_arg(mut sh, arg, in_dq), " ")
+                    sh.error("$name: ${if msg == "" { "parameter null or not set" } else { msg }}")
+                    sh.errflag = true
+                    if !sh.interactive {
+                        sh.exiting = true
+                        sh.exit_code = 1
+                    }
+                    return Sub { words: [], array: false, at: false }
+                }
+            }
+        } else if !colon && (op == '#' || op == '%') {
+            let two = r.len() > 1 && r.byte(1) == op
+            let opstr = sub(r, 0, if two { 2 } else { 1 })
+            let pat_text = sub(r, opstr.len(), r.len())
+            let pat = compile_pattern(expand_pattern(mut sh, pat_text), sh.opt("extendedglob"))
+            if val is .Some(v) {
+                val = .Some(map_values(v, { s => trim_match(s, pat, opstr) }))
+            }
+        } else if !colon && op == '/' {
+            let mode = "/"
+            let k: u64 = 1
+            if r.len() > 1 && (r.byte(1) == '/' || r.byte(1) == '#' || r.byte(1) == '%') {
+                mode = sub(r, 0, 2)
+                k = 2
+            }
+            // split pattern and replacement at the first unescaped '/'
+            let j = k
+            while j < r.len() && r.byte(j) != '/' {
+                if r.byte(j) == '\\' { j += 1 }
+                j += 1
+            }
+            let pat_text = sub(r, k, std.num.min(j, r.len()))
+            let repl_text = if j < r.len() { sub(r, j + 1, r.len()) } else { "" }
+            let pat = compile_pattern(expand_pattern(mut sh, pat_text), sh.opt("extendedglob"))
+            let repl = std.text.join(expand_arg(mut sh, repl_text, true), " ")
+            if val is .Some(v) {
+                val = .Some(map_values(v, { s => replace_match(s, pat, repl, mode) }))
+            }
+        } else if colon && r.len() > 0 && (std.text.is_ascii_digit(r.byte(0)) || r.byte(0) == ' ' || r.byte(0) == '(' || r.byte(0) == '$' || (r.byte(0) == '-' && false)) {
+            // ${x:offset} and ${x:offset:length}
+            let parts = r.splitn(":", 2)
+            let off = arith_eval(mut sh, expand_arith_text(mut sh, parts[0]))
+            let has_len = parts.len() > 1
+            let len = if has_len { arith_eval(mut sh, expand_arith_text(mut sh, parts[1])) } else { 0 }
+            if val is .Some(v) {
+                val = .Some(slice_value(v, off, has_len, len))
+            }
+        } else if colon && r.len() > 0 {
+            if val is .Some(v) {
+                let mods = r.clone()
+                val = .Some(map_values(v, { s => apply_modifiers(mut sh, s, mods) }))
+            }
+        } else {
+            sh.error("bad substitution")
+            sh.errflag = true
+            return Sub { words: [], array: false, at: false }
+        }
+    }
+    if val.is_none() && !sh.opt("unset") && !nested && name != "" && !length {
+        sh.error("$name: parameter not set")
+        sh.errflag = true
+        return Sub { words: [], array: false, at: false }
+    }
+    let v: Value = val ?? Value.Scalar("")
+    let is_array = v is .Array(_) || v is .Assoc(_)
+    // (k) and (v) on associative arrays
+    if v is .Assoc(m) {
+        let items: Vec<str> = []
+        if flags.has('k') && flags.has('v') {
+            m.for_each { k, x => items.push(k.clone()); items.push(x.clone()) }
+        } else if flags.has('k') {
+            for k in m.keys_view() { items.push(k.clone()) }
+        } else {
+            for x in m.values_view() { items.push(x.clone()) }
+        }
+        v = .Array(items)
+    }
+    let words = value_words(v)
+    // (j) and (F) join; then (s) and (f) split
+    if flags.join is .Some(sep) {
+        words = [std.text.join(words, sep)]
+        is_array = false
+    } else if flags.has('F') {
+        words = [std.text.join(words, "\n")]
+        is_array = false
+    }
+    if flags.split is .Some(sep) {
+        let out: Vec<str> = []
+        for x in words {
+            for y in x.split(sep) { if y.len() > 0 { out.push(y.clone()) } }
+        }
+        words = out
+        is_array = true
+    } else if flags.has('f') {
+        let out: Vec<str> = []
+        for x in words {
+            for y in x.split("\n") { if y.len() > 0 { out.push(y.clone()) } }
+        }
+        words = out
+        is_array = true
+    } else if flags.has('z') {
+        let out: Vec<str> = []
+        for x in words {
+            let parsed = try split_array_words(x)
+            if parsed is .Ok(ws) { for y in ws { out.push(y.clone()) } }
+        }
+        words = out
+        is_array = true
+    }
+    if eq_split {
+        let out: Vec<str> = []
+        for x in words {
+            for y in ifs_split(x, sh.ifs()) { out.push(y.clone()) }
+        }
+        words = out
+        is_array = true
+    }
+    if flags.has('u') {
+        let seen: Set<str> = Set.new()
+        let out: Vec<str> = []
+        for x in words {
+            if seen.insert(x.clone()) { out.push(x.clone()) }
+        }
+        words = out
+    }
+    if flags.has('o') || flags.has('O') {
+        if flags.has('n') {
+            words.sort_by { a, b => (std.num.parse_i64(a) ?? 0).cmp(std.num.parse_i64(b) ?? 0) }
+        } else if flags.has('i') {
+            words.sort_by { a, b => std.text.lower(a).cmp(std.text.lower(b)) }
+        } else {
+            words.sort()
+        }
+        if flags.has('O') { words.reverse() }
+    }
+    if flags.has('U') || flags.has('L') || flags.has('C') || flags.has('q') || flags.has('Q') || flags.has('V') || flags.has('%') {
+        let out: Vec<str> = []
+        for x in words {
+            let y = x.clone()
+            if flags.has('U') { y = std.text.upper(y) }
+            if flags.has('L') { y = std.text.lower(y) }
+            if flags.has('C') { y = capitalize(y) }
+            if flags.has('Q') { y = unquote(y) }
+            if flags.has('q') { y = if count_flag(flags.letters, 'q') >= 2 { single_quote_always(y) } else { shell_quote(y) } }
+            if flags.has('V') { y = visible(y) }
+            if flags.has('%') { y = expand_prompt(mut sh, y).text }
+            out.push(y)
+        }
+        words = out
+    }
+    if flags.pad_left is .Some(_) || flags.pad_right is .Some(_) {
+        // (l:N:) / (r:N:) pad or truncate to width N
+        let out: Vec<str> = []
+        for x in words {
+            let y = x.clone()
+            if flags.pad_left is .Some(w) {
+                let parts = w.splitn("\u{1}", 2)
+                let width = arith_eval(mut sh, parts[0]).to_u64()
+                let fill = if parts.len() > 1 && parts[1] != "" { parts[1].clone() } else { " " }
+                let cs = chars_of_str(y)
+                if cs.len() < width {
+                    let pad = ""
+                    while chars_of_str(pad).len() < width - cs.len() { pad.push(fill) }
+                    let pc = chars_of_str(pad)
+                    let t = ""
+                    for k in 0..width - cs.len() { t.push(pc[k]) }
+                    y = t.concat(y)
+                } else if cs.len() > width {
+                    let t = ""
+                    for k in cs.len() - width..cs.len() { t.push(cs[k]) }
+                    y = t
+                }
+            }
+            if flags.pad_right is .Some(w) {
+                let parts = w.splitn("\u{1}", 2)
+                let width = arith_eval(mut sh, parts[0]).to_u64()
+                let fill = if parts.len() > 1 && parts[1] != "" { parts[1].clone() } else { " " }
+                let cs = chars_of_str(y)
+                if cs.len() < width {
+                    let pad = ""
+                    while chars_of_str(pad).len() < width - cs.len() { pad.push(fill) }
+                    let pc = chars_of_str(pad)
+                    for k in 0..width - cs.len() { y.push(pc[k]) }
+                } else if cs.len() > width {
+                    let t = ""
+                    for k in 0..width { t.push(cs[k]) }
+                    y = t
+                }
+            }
+            out.push(y)
+        }
+        words = out
+    }
+    if flags.has('#') {
+        let out: Vec<str> = []
+        for x in words {
+            let code = arith_eval(mut sh, x)
+            out.push(std.text.from_scalar(code.to_u32()))
+        }
+        words = out
+    }
+    if length {
+        let count = if is_array { words.len() } else if words.len() > 0 { words[0].char_count() } else { 0 }
+        return Sub { words: ["$count"], array: false, at: false }
+    }
+    if flags.has('t') {
+        let t = if val_type_name(sh, name) is .Some(s) { s } else { "" }
+        return Sub { words: [t], array: false, at: false }
+    }
+    Sub { words, array: is_array, at: (at || eq_split) && is_array }
+}
+
+priv fn count_flag(letters: str, c: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..letters.len() {
+        if letters.byte(i) == c { n += 1 }
+    }
+    n
+}
+
+priv fn single_quote_always(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+/// Make control characters visible (^X), for the (V) flag.
+priv fn visible(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 {
+            out.push_byte('^')
+            out.push_byte(c + 64)
+        } else if c == 127 {
+            out.push_str("^?")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    bytes_to_str(out.view_of())
+}
+
+/// ${(t)name}: the parameter's type, zsh style.
+priv fn val_type_name(sh: Shell, name: str) -> Option<str> {
+    if sh.find_var(name) is .Some(v) {
+        let base = match v.value {
+            .Scalar(_) => if v.integer { "integer" } else { "scalar" },
+            .Array(_) => "array",
+            .Assoc(_) => "association",
+        }
+        let t = base.clone()
+        if sh.locals.len() > 0 && sh.has_local(name) { t.push("-local") }
+        if v.readonly { t.push("-readonly") }
+        if v.export { t.push("-export") }
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn capitalize(s: str) -> str {
+    let out = ""
+    let start = true
+    for ch in s.chars() {
+        let c: u32 = ch
+        let piece = std.text.from_scalar(c)
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            out.push(if start { std.text.upper(piece) } else { std.text.lower(piece) })
+            start = false
+        } else {
+            out.push(piece)
+            start = true
+        }
+    }
+    out
+}
+
+priv fn slice_value(v: Value, off: i64, has_len: bool, len: i64) -> Value {
+    match v {
+        .Array(a) => {
+            let n = a.len().to_i64()
+            let s = if off < 0 { std.num.max(n + off, 0) } else { std.num.min(off, n) }
+            let e = if !has_len { n } else if len < 0 { std.num.max(n + len, s) } else { std.num.min(s + len, n) }
+            let out: Vec<str> = []
+            let k = s
+            while k < e {
+                out.push(a[k.to_u64()].clone())
+                k += 1
+            }
+            .Array(out)
+        }
+        .Scalar(t) => {
+            let chars: Vec<str> = []
+            for ch in t.chars() { chars.push(std.text.from_scalar(ch)) }
+            let n = chars.len().to_i64()
+            let s = if off < 0 { std.num.max(n + off, 0) } else { std.num.min(off, n) }
+            let e = if !has_len { n } else if len < 0 { std.num.max(n + len, s) } else { std.num.min(s + len, n) }
+            let out = ""
+            let k = s
+            while k < e {
+                out.push(chars[k.to_u64()])
+                k += 1
+            }
+            .Scalar(out)
+        }
+        .Assoc(m) => .Assoc(m.clone()),
+    }
+}
+
+// ---------- entry points ----------
+
+/// Expand a raw word into escaped fields.
+pub fn expand_fields(mut sh: Shell, w: str, ctx: XCtx) -> Vec<Field> needs { Sys } {
+    let acc = Acc.new()
+    walk(mut sh, mut acc, w, 0, w.len(), false, ctx)
+    acc.finish()
+}
+
+/// Expand command words: substitutions, brace expansion, globbing and
+/// quote removal.
+pub fn expand_words(mut sh: Shell, words: Vec<str>, glob: bool) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    let ctx = XCtx { split: true, tilde: true, assign: false, glob_subst: false }
+    let do_glob = glob && sh.opt("glob")
+    let ext = sh.opt("extendedglob")
+    for w in words {
+        if sh.errflag { break }
+        // fast path: plain words need no work
+        if is_simple_word(w) {
+            out.push(w.clone())
+            continue
+        }
+        for f in expand_fields(mut sh, w, ctx) {
+            let pieces: Vec<str> = if f.text.contains("{") { brace_expand(f.text) } else { [f.text.clone()] }
+            for p in pieces {
+                if do_glob && has_glob_or_quals(p, ext) {
+                    match glob_expand(mut sh, p) {
+                        .Some(matches) => { for m in matches { out.push(m.clone()) } }
+                        .None => {
+                            if sh.opt("nullglob") || glob_has_null_qual(p) {
+                                {}
+                            } else if sh.opt("nomatch") {
+                                sh.error("no matches found: ${unescape(strip_quals(p))}")
+                                sh.errflag = true
+                                return out
+                            } else {
+                                out.push(unescape(p))
+                            }
+                        }
+                    }
+                } else {
+                    let t = unescape(p)
+                    if t.len() > 0 || f.quoted { out.push(t) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A word with nothing to expand.
+priv fn is_simple_word(w: str) -> bool {
+    if w.len() == 0 { return false }
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '/' || c == ',' || c == '+' || c == ':' || c == '@' || c == '%' || c >= 128) {
+            return false
+        }
+    }
+    true
+}
+
+/// Expand a word to one string (assignments, redirection targets).
+pub fn expand_one(mut sh: Shell, w: str) -> str needs { Sys } {
+    if is_simple_word(w) { return w.clone() }
+    let fields = expand_fields(mut sh, w, XCtx { split: false, tilde: true, assign: true, glob_subst: false })
+    let parts: Vec<str> = []
+    for f in fields { parts.push(unescape(f.text)) }
+    std.text.join(parts, " ")
+}
+
+/// Expand a word for use as a pattern (case, [[ == ]]): quoted parts stay
+/// escaped.
+pub fn expand_pattern_word(mut sh: Shell, w: str) -> str needs { Sys } {
+    expand_pattern(mut sh, w)
+}
+
+/// Expand a here-document body: $-substitutions and backquotes, with
+/// backslash quoting only before $ ` \ and newline.
+pub fn expand_heredoc(mut sh: Shell, text: str) -> str needs { Sys } {
+    let acc = Acc.new()
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if c == '\\' && i + 1 < n && (text.byte(i + 1) == '$' || text.byte(i + 1) == '`' || text.byte(i + 1) == '\\') {
+            acc.cur.push_byte(text.byte(i + 1))
+            i += 2
+            continue
+        }
+        if c == '\\' && i + 1 < n && text.byte(i + 1) == '\n' {
+            i += 2
+            continue
+        }
+        if c == '$' || c == '`' {
+            let before = acc.cur.len()
+            i = subst_at(mut sh, mut acc, text, i, n, true, XCtx { split: false, tilde: false, assign: false, glob_subst: false })
+            // substitution text was escaped; strip that back out
+            let tail = bytes_to_str(acc.cur.view_of()[before..])
+            acc.cur.truncate(before)
+            acc.cur.push_str(unescape(tail))
+            continue
+        }
+        acc.cur.push_byte(c)
+        i += 1
+    }
+    bytes_to_str(acc.cur.view_of())
+}
+
+/// Expand prompt-style text with $-substitutions (PROMPT_SUBST, print -P
+/// helpers): no splitting, no globbing.
+pub fn expand_string(mut sh: Shell, text: str) -> str needs { Sys } {
+    let acc = Acc.new()
+    walk(mut sh, mut acc, text, 0, text.len(), true, XCtx { split: false, tilde: false, assign: false, glob_subst: false })
+    let f = acc.finish()
+    let parts: Vec<str> = []
+    for x in f { parts.push(unescape(x.text)) }
+    std.text.join(parts, " ")
+}
+
+/// Expand the elements of an array assignment.
+pub fn expand_array_elems(mut sh: Shell, elems: Vec<str>) -> Vec<str> needs { Sys } {
+    expand_words(mut sh, elems, true)
+}
+
+/// The characters of `s`, one string per scalar.
+pub fn chars_of_str(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for ch in s.chars() { out.push(std.text.from_scalar(ch)) }
+    out
+}
+
+/// A leading [#N] (or [##N]) in arithmetic selects the output base.
+/// Returns (base, without-prefix, rest of the expression).
+pub fn arith_output_base(text: str) -> (u64, bool, str) {
+    let t = text.trim()
+    if !t.starts_with("[#") { return (10, false, text.clone()) }
+    let close = t.find("]") ?? 0
+    if close == 0 { return (10, false, text.clone()) }
+    let inner = sub(t, 2, close)
+    let plain = inner.starts_with("#")
+    let digits = if plain { sub(inner, 1, inner.len()) } else { inner }
+    let base = parse_u64_opt(digits) ?? 10
+    if base < 2 || base > 36 { return (10, false, sub(t, close + 1, t.len())) }
+    (base, plain, sub(t, close + 1, t.len()))
+}
+
+/// An integer in `base` as zsh prints it: 16#FF, or FF with `plain`.
+pub fn format_base(v: i64, base: u64, plain: bool) -> str {
+    let neg = v < 0
+    let x = if neg { (0 - v).to_u64() } else { v.to_u64() }
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let rev: Vec<str> = []
+    if x == 0 { rev.push("0") }
+    while x > 0 {
+        let d = x % base
+        rev.push(sub(digits, d, d + 1))
+        x = x / base
+    }
+    let out = if neg { "-" } else { "" }
+    if !plain { out.push("$base#") }
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(rev[k])
+    }
+    out
+}

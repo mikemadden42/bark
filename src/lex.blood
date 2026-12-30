@@ -1,0 +1,290 @@
+// lex.blood — word scanning, after zsh's Src/lex.c.
+//
+// The scanners find where a word (or a quoted/substituted span inside one)
+// ends, honouring '...', "...", $'...', \x, `...`, $(...), $((...)), ${...}
+// and parenthesised glob groups.  Running off the end of the text fails with
+// `Incomplete`, which the interactive reader turns into a PS2 continuation.
+namespace bark
+
+pub struct Incomplete {
+    pub what: str
+}
+
+/// Shell metacharacters that end an unquoted word.
+pub fn is_meta(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')'
+}
+
+pub fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+pub fn is_name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+
+pub fn is_name_char(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// An owned copy of s[a..b].
+pub fn sub(s: str, a: u64, b: u64) -> str {
+    if a >= b { return "" }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+/// True when s is a valid parameter name.
+pub fn is_ident(s: str) -> bool {
+    if s.len() == 0 || !is_name_start(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        if !is_name_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Skip to the end of a '...' string that starts after the opening quote.
+pub fn scan_squote(s: str, i: u64) -> u64 fails { Incomplete } {
+    let j = i
+    while j < s.len() {
+        if s.byte(j) == '\'' { return j + 1 }
+        j += 1
+    }
+    fail Incomplete { what: "quote" }
+}
+
+/// $'...' allows backslash escapes, including \'.
+pub fn scan_ansi(s: str, i: u64) -> u64 fails { Incomplete } {
+    let j = i
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' { j += 2; continue }
+        if c == '\'' { return j + 1 }
+        j += 1
+    }
+    fail Incomplete { what: "quote" }
+}
+
+/// Skip a "..." string starting after the opening quote.
+pub fn scan_dquote(s: str, i: u64) -> u64 fails { Incomplete } {
+    let j = i
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' { j += 2; continue }
+        if c == '"' { return j + 1 }
+        if c == '`' { j = scan_bquote(s, j + 1)?; continue }
+        if c == '$' {
+            // inside double quotes a single quote in ${...} is literal
+            if j + 1 < s.len() && s.byte(j + 1) == '{' {
+                j = scan_braces_dq(s, j + 2)?
+            } else {
+                j = scan_dollar(s, j)?
+            }
+            continue
+        }
+        j += 1
+    }
+    fail Incomplete { what: "dquote" }
+}
+
+/// Skip a `...` command substitution starting after the opening backquote.
+pub fn scan_bquote(s: str, i: u64) -> u64 fails { Incomplete } {
+    let j = i
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' { j += 2; continue }
+        if c == '`' { return j + 1 }
+        j += 1
+    }
+    fail Incomplete { what: "bquote" }
+}
+
+/// Skip a balanced (...) group starting after the opening paren.  Quotes,
+/// nested substitutions and comments inside are honoured.
+pub fn scan_parens(s: str, i: u64) -> u64 fails { Incomplete } {
+    let depth: u64 = 1
+    let j = i
+    let at_word_start = false
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' { j += 2; at_word_start = false; continue }
+        if c == '\'' { j = scan_squote(s, j + 1)?; at_word_start = false; continue }
+        if c == '"' { j = scan_dquote(s, j + 1)?; at_word_start = false; continue }
+        if c == '`' { j = scan_bquote(s, j + 1)?; at_word_start = false; continue }
+        if c == '$' { j = scan_dollar(s, j)?; at_word_start = false; continue }
+        if c == '#' && at_word_start {
+            while j < s.len() && s.byte(j) != '\n' { j += 1 }
+            continue
+        }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+        at_word_start = is_meta(c)
+        j += 1
+    }
+    fail Incomplete { what: "paren" }
+}
+
+/// Skip a ${...} body starting after the opening brace.
+pub fn scan_braces(s: str, i: u64) -> u64 fails { Incomplete } {
+    let depth: u64 = 1
+    let j = i
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' { j += 2; continue }
+        if c == '\'' { j = scan_squote(s, j + 1)?; continue }
+        if c == '"' { j = scan_dquote(s, j + 1)?; continue }
+        if c == '`' { j = scan_bquote(s, j + 1)?; continue }
+        if c == '$' { j = scan_dollar(s, j)?; continue }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+        j += 1
+    }
+    fail Incomplete { what: "braceparam" }
+}
+
+/// scan_braces for a ${...} inside double quotes: ' is not a quote.
+pub fn scan_braces_dq(s: str, i: u64) -> u64 fails { Incomplete } {
+    let depth: u64 = 1
+    let j = i
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' { j += 2; continue }
+        if c == '"' { j = scan_dquote(s, j + 1)?; continue }
+        if c == '`' { j = scan_bquote(s, j + 1)?; continue }
+        if c == '$' {
+            if j + 1 < s.len() && s.byte(j + 1) == '{' { j = scan_braces_dq(s, j + 2)? } else { j = scan_dollar(s, j)? }
+            continue
+        }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+        j += 1
+    }
+    fail Incomplete { what: "braceparam" }
+}
+
+/// Skip a $-expansion starting at the '$'.
+pub fn scan_dollar(s: str, i: u64) -> u64 fails { Incomplete } {
+    if i + 1 >= s.len() { return i + 1 }
+    let n = s.byte(i + 1)
+    if n == '(' { return scan_parens(s, i + 2)? }
+    if n == '{' { return scan_braces(s, i + 2)? }
+    if n == '\'' { return scan_ansi(s, i + 2)? }
+    if n == '[' {
+        // $[ arithmetic ] (old form)
+        let j = i + 2
+        let depth: u64 = 1
+        while j < s.len() {
+            let c = s.byte(j)
+            if c == '[' { depth += 1 }
+            if c == ']' {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            j += 1
+        }
+        fail Incomplete { what: "bracket" }
+    }
+    i + 1
+}
+
+/// True when s[i..] is "(" optional blanks ")" — the parens of a function
+/// definition.
+pub fn is_empty_parens(s: str, i: u64) -> bool {
+    if i >= s.len() || s.byte(i) != '(' { return false }
+    let j = i + 1
+    while j < s.len() && is_blank(s.byte(j)) { j += 1 }
+    j < s.len() && s.byte(j) == ')'
+}
+
+/// Numeric glob range <a-b> at s[i] (zsh's <->).
+pub fn numeric_range_end(s: str, i: u64) -> u64 {
+    if i >= s.len() || s.byte(i) != '<' { return 0 }
+    let j = i + 1
+    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) { j += 1 }
+    if j >= s.len() || s.byte(j) != '-' { return 0 }
+    j += 1
+    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) { j += 1 }
+    if j < s.len() && s.byte(j) == '>' { return j + 1 }
+    0
+}
+
+/// Find the end of the word that starts at `i`.  `paren_ok` lets a word
+/// start with '(' (a glob group in argument position).
+pub fn scan_word(s: str, i: u64, paren_ok: bool) -> u64 fails { Incomplete } {
+    let start = i
+    let j = i
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' {
+            if j + 1 >= s.len() { fail Incomplete { what: "backslash" } }
+            j += 2
+            continue
+        }
+        if c == '\'' { j = scan_squote(s, j + 1)?; continue }
+        if c == '"' { j = scan_dquote(s, j + 1)?; continue }
+        if c == '`' { j = scan_bquote(s, j + 1)?; continue }
+        if c == '$' {
+            if j + 1 < s.len() && s.byte(j + 1) == '"' {
+                j = scan_dquote(s, j + 2)?
+                continue
+            }
+            j = scan_dollar(s, j)?
+            continue
+        }
+        if c == '(' {
+            if j == start && !paren_ok { break }
+            if j > start && is_empty_parens(s, j) && s.byte(j - 1) != '=' { break }
+            j = scan_parens(s, j + 1)?
+            continue
+        }
+        if (c == '<' || c == '>') && j + 1 < s.len() && s.byte(j + 1) == '(' && j == start {
+            j = scan_parens(s, j + 2)?
+            continue
+        }
+        if c == '=' && j == start && j + 1 < s.len() && s.byte(j + 1) == '(' {
+            j = scan_parens(s, j + 2)?
+            continue
+        }
+        if c == '<' {
+            let e = numeric_range_end(s, j)
+            if e > 0 { j = e; continue }
+        }
+        if is_meta(c) { break }
+        j += 1
+    }
+    j
+}
+
+/// True when the raw word contains no quoting or expansion characters.
+pub fn is_plain_word(w: str) -> bool {
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if c == '\\' || c == '\'' || c == '"' || c == '$' || c == '`' { return false }
+    }
+    true
+}
+
+/// Remove quoting from a word without expanding it (for here-doc
+/// delimiters, case-insensitive checks and the like).
+pub fn unquote(w: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        if c == '\\' && i + 1 < w.len() {
+            out.push_byte(w.byte(i + 1))
+            i += 2
+            continue
+        }
+        if c == '\'' || c == '"' {
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    bytes_to_str(out.view_of())
+}

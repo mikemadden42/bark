@@ -1,0 +1,496 @@
+// shell.blood — the shell's state, after zsh's Src/params.c and
+// Src/options.c.
+//
+// zsh keeps its state in C globals.  Blood has no mutable globals, so all of
+// it lives in one `Shell` value that the executor threads through as
+// `mut sh: Shell`.  Parameters follow zsh: scalars, arrays (1-based) and
+// associative arrays, with dynamic `local` scoping.
+namespace bark
+
+pub const BARK_VERSION: str = "0.1.0"
+
+pub enum Value {
+    Scalar(str)
+    Array(Vec<str>)
+    Assoc(Map<str, str>)
+}
+
+pub struct Var {
+    pub value: Value
+    pub export: bool = false
+    pub readonly: bool = false
+    pub integer: bool = false
+    pub lower: bool = false
+    pub upper: bool = false
+}
+
+pub struct Func {
+    pub body: Vec<Sublist>
+    pub text: str
+}
+
+@derive(Copy, Eq)
+pub enum JobState { Running, Stopped, Done }
+
+pub struct Job {
+    pub id: u64
+    pub pgid: i32
+    pub pids: Vec<i32>
+    pub alive: Vec<bool>
+    pub statuses: Vec<i32>
+    pub text: str
+    pub state: JobState
+    pub status: i32
+    pub notified: bool
+    pub disowned: bool
+}
+
+pub struct Shell {
+    pub globals: Map<str, Var>
+    pub locals: Vec<Map<str, Var>>
+    pub positional: Vec<str>
+    pub arg0: str
+    pub status: i32
+    pub pipestatus: Vec<i32>
+    pub last_bg: i32
+    pub pid: i32
+    pub opts: Map<str, bool>
+    pub aliases: Map<str, str>
+    pub funcs: Map<str, Func>
+    pub jobs: Vec<Job>
+    pub cur_job: u64
+    pub prev_job: u64
+    pub dirstack: Vec<str>
+    pub history: Vec<str>
+    pub hist_base: u64
+    pub breaks: u64
+    pub contflag: bool
+    pub retflag: bool
+    pub exiting: bool
+    pub exit_code: i32
+    pub errflag: bool
+    pub loop_depth: u64
+    pub func_depth: u64
+    pub noerrexit: u64
+    pub interactive: bool
+    pub login: bool
+    pub in_child: bool
+    pub job_control: bool
+    pub tty_fd: i32
+    pub shell_pgid: i32
+    pub traps: Map<str, str>
+    pub start_ms: i64
+    pub lineno: u64
+    pub script_name: str
+    pub func_stack: Vec<str>
+    pub subst_status: i32
+    pub close_after: Vec<i32>
+    pub last_arg: str
+    pub self_path: str
+    pub kill_ring: str
+    pub unlink_after: Vec<str>
+    pub source_depth: u64
+    pub cmd_hash: Map<str, str>
+    pub decl_arrays: Map<str, Vec<str>>
+    pub getopts_pos: u64
+}
+
+/// zsh option names (lower case, no underscores) and their defaults.
+const OPTION_DEFAULTS: [(str, bool); 59] = [
+    ("aliases", true), ("allexport", false), ("appendhistory", true),
+    ("autocd", false), ("autolist", true), ("automenu", true),
+    ("autopushd", false), ("badpattern", true), ("banghist", true),
+    ("bareglobqual", true), ("caseglob", true), ("cdablevars", false),
+    ("chaselinks", false), ("checkjobs", true), ("clobber", true),
+    ("correct", false), ("errexit", false), ("errreturn", false),
+    ("exec", true), ("extendedglob", false), ("extendedhistory", false),
+    ("functionargzero", true), ("glob", true), ("globdots", false),
+    ("globsubst", false), ("hashcmds", true), ("histignorealldups", false),
+    ("histignoredups", false), ("histignorespace", false), ("histreduceblanks", false),
+    ("hup", true), ("ignoreeof", false), ("incappendhistory", false),
+    ("interactive", false), ("interactivecomments", true), ("ksharrays", false),
+    ("localoptions", false), ("login", false), ("markdirs", false),
+    ("monitor", false), ("multios", true), ("nomatch", true),
+    ("notify", true), ("nullglob", false), ("numericglobsort", false),
+    ("pipefail", false), ("printexitvalue", false), ("promptbang", true),
+    ("promptpercent", true), ("promptsubst", false), ("pushdignoredups", false),
+    ("pushdsilent", false), ("pushdtohome", false), ("rcexpandparam", false), ("rcs", true),
+    ("sharehistory", false), ("shwordsplit", false), ("unset", true),
+    ("xtrace", false),
+]
+
+/// Single-letter flags for `set -X` and `$-`, as zsh's optletters.
+const OPTION_LETTERS: [(u8, str); 11] = [
+    ('e', "errexit"), ('x', "xtrace"), ('F', "noglob"), ('C', "noclobber"),
+    ('i', "interactive"), ('l', "login"), ('m', "monitor"), ('v', "verbose"),
+    ('n', "noexec"), ('u', "nounset"), ('f', "norcs"),
+]
+
+pub fn Shell.new() -> Shell {
+    let opts: Map<str, bool> = Map.new()
+    for d in OPTION_DEFAULTS { opts.insert(d.0.clone(), d.1) }
+    opts.insert("verbose", false)
+    Shell {
+        globals: Map.new(), locals: [], positional: [], arg0: "bark", status: 0,
+        pipestatus: [], last_bg: 0, pid: 0, opts, aliases: Map.new(), funcs: Map.new(),
+        jobs: [], cur_job: 0, prev_job: 0, dirstack: [], history: [], hist_base: 1,
+        breaks: 0, contflag: false, retflag: false, exiting: false, exit_code: 0,
+        errflag: false, loop_depth: 0, func_depth: 0, noerrexit: 0, interactive: false,
+        login: false, in_child: false, job_control: false, tty_fd: 0, shell_pgid: 0,
+        traps: Map.new(), start_ms: 0, lineno: 0, script_name: "bark", func_stack: [],
+        subst_status: 0, close_after: [], last_arg: "", self_path: "", kill_ring: "", unlink_after: [], source_depth: 0, cmd_hash: Map.new(), decl_arrays: Map.new(), getopts_pos: 0,
+    }
+}
+
+/// Canonical option name: lower case, '_' and '-' removed.
+pub fn opt_canon(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && c != '-' && c < 128 { out.push_byte(std.text.ascii_lower(c)) }
+    }
+    out
+}
+
+pub fn Shell.opt(sh: Shell, name: str) -> bool {
+    sh.opts.get_cloned_str(name) ?? false
+}
+
+/// Set option `name` (canonical, possibly "no"-prefixed).  False when it
+/// is not an option bark knows.
+pub fn Shell.set_opt(mut sh: Shell, name: str, on: bool) -> bool {
+    let n = opt_canon(name)
+    if sh.opts.contains_str(n) {
+        sh.opts.insert(n, on)
+        return true
+    }
+    if n.starts_with("no") {
+        let rest = sub(n, 2, n.len())
+        if sh.opts.contains_str(rest) {
+            sh.opts.insert(rest, !on)
+            return true
+        }
+    }
+    // the "no" forms that are options in their own right in zsh
+    if n == "noglob" { sh.opts.insert("glob", !on); return true }
+    if n == "noclobber" { sh.opts.insert("clobber", !on); return true }
+    if n == "noexec" { sh.opts.insert("exec", !on); return true }
+    false
+}
+
+/// The option for single-letter flag `c`, e.g. 'e' -> "errexit".
+pub fn opt_for_letter(c: u8) -> str {
+    for l in OPTION_LETTERS {
+        if l.0 == c { return l.1.clone() }
+    }
+    ""
+}
+
+/// The value of `$-`.
+pub fn Shell.flags_string(sh: Shell) -> str {
+    let out = ""
+    for l in OPTION_LETTERS {
+        let name = l.1.clone()
+        let on = if name.starts_with("no") { !sh.opt(sub(name, 2, name.len())) } else { sh.opt(name) }
+        if on {
+            let c: u8 = l.0
+            out.push(std.text.from_scalar(c.to_u32()))
+        }
+    }
+    out
+}
+
+/// All option names, sorted.
+pub fn Shell.option_names(sh: Shell) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in sh.opts.keys_view() { names.push(k.clone()) }
+    names.sort()
+    names
+}
+
+pub fn option_default(name: str) -> bool {
+    for d in OPTION_DEFAULTS {
+        if d.0 == name { return d.1 }
+    }
+    false
+}
+
+// ---------- parameters ----------
+
+/// The variable `name` from the innermost scope that has it.
+pub fn Shell.find_var(sh: Shell, name: str) -> Option<Var> {
+    let i = sh.locals.len()
+    while i > 0 {
+        i -= 1
+        if sh.locals[i].get_cloned_str(name) is .Some(v) { return .Some(v) }
+    }
+    sh.globals.get_cloned_str(name)
+}
+
+/// Which scope holds `name`: the local scope index + 1, 0 for globals, or
+/// `.None` when unset.
+priv fn Shell.scope_of(sh: Shell, name: str) -> Option<u64> {
+    let i = sh.locals.len()
+    while i > 0 {
+        i -= 1
+        if sh.locals[i].contains_str(name) { return .Some(i + 1) }
+    }
+    if sh.globals.contains_str(name) { return .Some(0) }
+    .None
+}
+
+/// Store `v` as `name` in the scope that already has it (else global).
+pub fn Shell.store_var(mut sh: Shell, name: str, move v: Var) {
+    if sh.scope_of(name) is .Some(s) {
+        if s > 0 {
+            sh.locals[s - 1].insert(name.clone(), v)
+            return
+        }
+    }
+    sh.globals.insert(name.clone(), v)
+}
+
+/// Create `name` in the innermost function scope (typeset/local).
+pub fn Shell.store_local(mut sh: Shell, name: str, move v: Var) {
+    let n = sh.locals.len()
+    if n == 0 {
+        sh.globals.insert(name.clone(), v)
+    } else {
+        sh.locals[n - 1].insert(name.clone(), v)
+    }
+}
+
+pub fn Shell.has_local(sh: Shell, name: str) -> bool {
+    let n = sh.locals.len()
+    n > 0 && sh.locals[n - 1].contains_str(name)
+}
+
+pub fn Shell.is_set(sh: Shell, name: str) -> bool needs { Sys } {
+    if sh.special_value(name).is_some() { return true }
+    sh.scope_of(name).is_some()
+}
+
+/// The value of a special parameter, computed on demand.
+pub fn Shell.special_value(sh: Shell, name: str) -> Option<Value> needs { Sys } {
+    if name.len() > 0 && std.text.is_ascii_digit(name.byte(0)) {
+        let n = std.num.parse_u64(name) ?? 0
+        if n == 0 { return .Some(.Scalar(sh.arg0.clone())) }
+        if n <= sh.positional.len() { return .Some(.Scalar(sh.positional[n - 1].clone())) }
+        return .None
+    }
+    match name {
+        "?" | "status" => .Some(.Scalar("${sh.status}")),
+        "$" => .Some(.Scalar("${sh.pid}")),
+        "#" | "ARGC" => .Some(.Scalar("${sh.positional.len()}")),
+        "*" | "@" | "argv" => .Some(.Array(sh.positional.clone())),
+        "!" => .Some(.Scalar("${sh.last_bg}")),
+        "-" => .Some(.Scalar(sh.flags_string())),
+        "_" => .Some(.Scalar(sh.last_arg.clone())),
+        "RANDOM" => .Some(.Scalar("${Sys.random() % 32768}")),
+        "SECONDS" => .Some(.Scalar("${(now_ms() - sh.start_ms) / 1000}")),
+        "EPOCHSECONDS" => .Some(.Scalar("${Sys.time()}")),
+        "LINENO" => .Some(.Scalar("${sh.lineno}")),
+        "PPID" => .Some(.Scalar("${Sys.getppid()}")),
+        "UID" => .Some(.Scalar("${Sys.getuid()}")),
+        "EUID" => .Some(.Scalar("${Sys.geteuid()}")),
+        "HISTCMD" => .Some(.Scalar("${sh.hist_base + sh.history.len()}")),
+        "pipestatus" => {
+            let v: Vec<str> = []
+            for s in sh.pipestatus { v.push("$s") }
+            .Some(.Array(v))
+        }
+        "path" => {
+            let p = sh.find_var("PATH")
+            let text = if p is .Some(v) { value_scalar(v.value) } else { "" }
+            .Some(.Array(if text == "" { [] } else { text.split(":") }))
+        }
+        "funcstack" => {
+            let v: Vec<str> = []
+            let i = sh.func_stack.len()
+            while i > 0 {
+                i -= 1
+                v.push(sh.func_stack[i].clone())
+            }
+            .Some(.Array(v))
+        }
+        _ => .None,
+    }
+}
+
+/// A scalar view of a value: arrays join with spaces.
+pub fn value_scalar(v: Value) -> str {
+    match v {
+        .Scalar(s) => s.clone(),
+        .Array(a) => std.text.join(a.clone(), " "),
+        .Assoc(m) => {
+            let vals: Vec<str> = []
+            for x in m.values_view() { vals.push(x.clone()) }
+            std.text.join(vals, " ")
+        }
+    }
+}
+
+/// The value of `name`, specials included.
+pub fn Shell.get_value(sh: Shell, name: str) -> Option<Value> needs { Sys } {
+    if sh.special_value(name) is .Some(v) { return .Some(v) }
+    if sh.find_var(name) is .Some(v) { return .Some(v.value) }
+    .None
+}
+
+/// `name` as a scalar ("" when unset).
+pub fn Shell.get(sh: Shell, name: str) -> str needs { Sys } {
+    if sh.get_value(name) is .Some(v) { value_scalar(v) } else { "" }
+}
+
+pub fn Shell.get_array(sh: Shell, name: str) -> Vec<str> needs { Sys } {
+    match sh.get_value(name) {
+        .Some(.Array(a)) => a,
+        .Some(.Scalar(s)) => [s],
+        .Some(.Assoc(m)) => {
+            let vals: Vec<str> = []
+            for x in m.values_view() { vals.push(x.clone()) }
+            vals
+        }
+        .None => [],
+    }
+}
+
+pub fn Shell.is_readonly(sh: Shell, name: str) -> bool {
+    if sh.find_var(name) is .Some(v) { v.readonly } else { false }
+}
+
+/// Report an error the zsh way: "bark: msg" (with the script and line
+/// when not interactive).
+pub fn Shell.error(sh: Shell, msg: str) needs { Sys } {
+    let head = if !sh.interactive && sh.lineno > 0 {
+        "${sh.script_name}:${sh.lineno}: "
+    } else {
+        "bark: "
+    }
+    fd_write(2, "$head$msg\n")
+}
+
+/// Set a scalar, honouring attributes (integer, case).  False (with an
+/// error printed) when the parameter is read-only.
+pub fn Shell.set(mut sh: Shell, name: str, value: str) -> bool needs { Sys } {
+    if name == "path" {
+        return sh.set("PATH", value.replace(" ", ":"))
+    }
+    let old = sh.find_var(name)
+    let v: Var = Var { value: .Scalar(value.clone()) }
+    if old is .Some(o) {
+        if o.readonly {
+            sh.error("read-only variable: $name")
+            return false
+        }
+        v.export = o.export
+        v.integer = o.integer
+        v.lower = o.lower
+        v.upper = o.upper
+    } else if sh.opt("allexport") {
+        v.export = true
+    }
+    if v.integer {
+        let n = arith_eval(mut sh, value)
+        v.value = .Scalar("$n")
+    } else if v.lower {
+        v.value = .Scalar(std.text.lower(value))
+    } else if v.upper {
+        v.value = .Scalar(std.text.upper(value))
+    }
+    sh.store_var(name, v)
+    true
+}
+
+pub fn Shell.set_array(mut sh: Shell, name: str, move items: Vec<str>) -> bool needs { Sys } {
+    if name == "path" {
+        return sh.set("PATH", std.text.join(items, ":"))
+    }
+    if name == "argv" {
+        sh.positional = items
+        return true
+    }
+    let old = sh.find_var(name)
+    let v: Var = Var { value: .Array(items) }
+    if old is .Some(o) {
+        if o.readonly {
+            sh.error("read-only variable: $name")
+            return false
+        }
+        v.export = o.export
+    }
+    sh.store_var(name, v)
+    true
+}
+
+pub fn Shell.set_assoc(mut sh: Shell, name: str, move m: Map<str, str>) -> bool needs { Sys } {
+    let old = sh.find_var(name)
+    let v: Var = Var { value: .Assoc(m) }
+    if old is .Some(o) {
+        if o.readonly {
+            sh.error("read-only variable: $name")
+            return false
+        }
+    }
+    sh.store_var(name, v)
+    true
+}
+
+pub fn Shell.unset(mut sh: Shell, name: str) -> bool needs { Sys } {
+    if sh.find_var(name) is .Some(o) {
+        if o.readonly {
+            sh.error("read-only variable: $name")
+            return false
+        }
+    }
+    if name == "path" { return sh.unset("PATH") }
+    if sh.scope_of(name) is .Some(s) {
+        if s > 0 {
+            let _ = sh.locals[s - 1].shift_remove(name)
+        } else {
+            let _ = sh.globals.shift_remove(name)
+        }
+    }
+    true
+}
+
+pub fn Shell.set_export(mut sh: Shell, name: str, on: bool) {
+    let v = sh.find_var(name) ?? Var { value: .Scalar("") }
+    v.export = on
+    sh.store_var(name, v)
+}
+
+/// Every visible parameter name (innermost scope wins), sorted.
+pub fn Shell.var_names(sh: Shell) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for k in sh.globals.keys_view() { let _ = seen.insert(k.clone()) }
+    for scope in sh.locals {
+        for k in scope.keys_view() { let _ = seen.insert(k.clone()) }
+    }
+    let names: Vec<str> = []
+    for k in seen.items_view() { names.push(k.clone()) }
+    names.sort()
+    names
+}
+
+/// The environment for a child: every exported scalar as NAME=value.
+pub fn Shell.env_list(sh: Shell) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in sh.var_names() {
+        if sh.find_var(name) is .Some(v) {
+            if v.export {
+                out.push("$name=${value_scalar(v.value)}")
+            }
+        }
+    }
+    out
+}
+
+/// The function scope stack: enter and leave.
+pub fn Shell.push_scope(mut sh: Shell) { sh.locals.push(Map.new()) }
+
+pub fn Shell.pop_scope(mut sh: Shell) {
+    let _ = try sh.locals.pop()
+}
+
+pub fn Shell.home(sh: Shell) -> str needs { Sys } { sh.get("HOME") }

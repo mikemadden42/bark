@@ -1,0 +1,1018 @@
+// parse.blood — the grammar, after zsh's Src/parse.c.
+//
+//   list     : { sublist ( ';' | '&' | '&|' | newline ) }
+//   sublist  : pipeline { ( '&&' | '||' ) pipeline }
+//   pipeline : [ '!' ] [ 'time' ] command { ( '|' | '|&' ) command }
+//   command  : simple | '(' list ')' | '{' list '}' | if | while | until
+//            | for | foreach | select | repeat | case | function | '[[' ']]'
+//            | '((' '))' | name '()' command | '()' command args
+//
+// Aliases are expanded at command position by splicing their text into the
+// source, as zsh's lexer does with its input stack.
+namespace bark
+
+pub struct ParseError {
+    pub msg: str
+    pub incomplete: bool
+    pub line: u64
+}
+
+pub struct Parser {
+    pub src: str
+    pub pos: u64
+    pub aliases: Map<str, str>
+    priv guard_names: Vec<str>
+    priv guard_ends: Vec<u64>
+    priv hd_nl: u64         // index of the newline after which bodies start
+    priv hd_next: u64       // where the next here-document body starts
+    priv brace_depth: u64
+    priv foreach_depth: u64
+    priv line_pos: u64
+    priv line_no: u64
+    pub first_line: u64
+}
+
+/// The redirection operator found at the parser's position.
+@derive(Copy)
+pub struct RedirTok {
+    pub fd: i32
+    pub op: RedirOp
+    pub len: u64
+    pub strip_tabs: bool
+}
+
+pub fn Parser.new(src: str, move aliases: Map<str, str>) -> Parser {
+    Parser {
+        src: src.clone(), pos: 0, aliases, guard_names: [], guard_ends: [],
+        hd_nl: std.u64.MAX, hd_next: 0, brace_depth: 0, foreach_depth: 0,
+        line_pos: 0, line_no: 1, first_line: 1,
+    }
+}
+
+pub fn Parser.at_eof(p: Parser) -> bool { p.pos >= p.src.len() }
+
+pub fn Parser.byte_at(p: Parser, i: u64) -> u8 {
+    if i < p.src.len() { p.src.byte(i) } else { 0 }
+}
+
+/// The current line number (1-based, offset by first_line).
+pub fn Parser.line(mut p: Parser) -> u64 {
+    if p.pos < p.line_pos {
+        p.line_pos = 0
+        p.line_no = 1
+    }
+    let i = p.line_pos
+    while i < p.pos && i < p.src.len() {
+        if p.src.byte(i) == '\n' { p.line_no += 1 }
+        i += 1
+    }
+    p.line_pos = p.pos
+    p.line_no + p.first_line - 1
+}
+
+pub fn Parser.error(mut p: Parser, msg: str, incomplete: bool) -> ParseError {
+    ParseError { msg: msg.clone(), incomplete, line: p.line() }
+}
+
+/// Skip blanks, backslash-newlines and comments (but not newlines).
+pub fn Parser.skip_blanks(mut p: Parser) {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if is_blank(c) {
+            p.pos += 1
+        } else if c == '\\' && p.byte_at(p.pos + 1) == '\n' {
+            p.pos += 2
+        } else if c == '#' {
+            while p.pos < p.src.len() && p.src.byte(p.pos) != '\n' { p.pos += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+/// Step over the newline at the current position, jumping past any
+/// here-document bodies that follow it.
+pub fn Parser.take_newline(mut p: Parser) {
+    if p.pos == p.hd_nl {
+        p.pos = p.hd_next
+        p.hd_nl = std.u64.MAX
+        p.hd_next = 0
+    } else {
+        p.pos += 1
+    }
+}
+
+/// Skip blanks, comments and newlines.
+pub fn Parser.skip_newlines(mut p: Parser) {
+    while true {
+        p.skip_blanks()
+        if p.pos < p.src.len() && p.src.byte(p.pos) == '\n' {
+            p.take_newline()
+        } else {
+            break
+        }
+    }
+}
+
+/// Skip separators between a loop header and its body: blanks, newlines
+/// and semicolons.
+pub fn Parser.skip_separators(mut p: Parser) {
+    while true {
+        p.skip_newlines()
+        if p.pos < p.src.len() && p.src.byte(p.pos) == ';' && p.byte_at(p.pos + 1) != ';' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+/// The control operator at the position, or "" when a word (or a
+/// redirection) starts here.
+pub fn Parser.op(p: Parser) -> str {
+    if p.at_eof() { return "" }
+    let c = p.src.byte(p.pos)
+    let n = p.byte_at(p.pos + 1)
+    if c == ';' {
+        if n == ';' { return ";;" }
+        if n == '&' { return ";&" }
+        if n == '|' { return ";|" }
+        return ";"
+    }
+    if c == '&' {
+        if n == '&' { return "&&" }
+        if n == '|' { return "&|" }
+        if n == '!' { return "&!" }
+        if n == '>' { return "" }
+        return "&"
+    }
+    if c == '|' {
+        if n == '|' { return "||" }
+        if n == '&' { return "|&" }
+        return "|"
+    }
+    if c == '\n' { return "\n" }
+    if c == '(' { return "(" }
+    if c == ')' { return ")" }
+    ""
+}
+
+/// The redirection at the position, if any.
+pub fn Parser.redir_at(p: Parser) -> Option<RedirTok> {
+    let i = p.pos
+    // <n-m> is a numeric glob, not a redirection
+    if numeric_range_end(p.src, i) > 0 { return .None }
+    let fd: i32 = -1
+    let j = i
+    while j < p.src.len() && std.text.is_ascii_digit(p.src.byte(j)) { j += 1 }
+    if j > i && j < p.src.len() && (p.src.byte(j) == '<' || p.src.byte(j) == '>') && j - i < 4 {
+        fd = (std.num.parse_u64(sub(p.src, i, j)) ?? 0).to_i32()
+        i = j
+    }
+    let c = p.byte_at(i)
+    let n = p.byte_at(i + 1)
+    let n2 = p.byte_at(i + 2)
+    let pre = i - p.pos
+    if c == '&' && n == '>' && fd < 0 {
+        if n2 == '>' { return .Some(RedirTok { fd: -1, op: .AppendErr, len: 3, strip_tabs: false }) }
+        return .Some(RedirTok { fd: -1, op: .OutErr, len: 2, strip_tabs: false })
+    }
+    if c == '<' {
+        if n == '(' { return .None }
+        if n == '<' {
+            if n2 == '<' { return .Some(RedirTok { fd, op: .HereStr, len: pre + 3, strip_tabs: false }) }
+            if n2 == '-' { return .Some(RedirTok { fd, op: .HereDoc, len: pre + 3, strip_tabs: true }) }
+            return .Some(RedirTok { fd, op: .HereDoc, len: pre + 2, strip_tabs: false })
+        }
+        if n == '>' { return .Some(RedirTok { fd, op: .ReadWrite, len: pre + 2, strip_tabs: false }) }
+        if n == '&' { return .Some(RedirTok { fd, op: .DupIn, len: pre + 2, strip_tabs: false }) }
+        return .Some(RedirTok { fd, op: .In, len: pre + 1, strip_tabs: false })
+    }
+    if c == '>' {
+        if n == '(' { return .None }
+        if n == '>' {
+            if n2 == '|' || n2 == '!' { return .Some(RedirTok { fd, op: .AppendClobber, len: pre + 3, strip_tabs: false }) }
+            return .Some(RedirTok { fd, op: .Append, len: pre + 2, strip_tabs: false })
+        }
+        if n == '|' || n == '!' { return .Some(RedirTok { fd, op: .Clobber, len: pre + 2, strip_tabs: false }) }
+        if n == '&' { return .Some(RedirTok { fd, op: .DupOut, len: pre + 2, strip_tabs: false }) }
+        return .Some(RedirTok { fd, op: .Out, len: pre + 1, strip_tabs: false })
+    }
+    .None
+}
+
+/// End of the word at the position.
+pub fn Parser.word_end(mut p: Parser, paren_ok: bool) -> u64 fails { ParseError } {
+    try {
+        scan_word(p.src, p.pos, paren_ok)?
+    } catch {
+        Incomplete { what } => {
+            let e = p.error("unmatched $what", true)
+            fail e
+        }
+    }
+}
+
+/// The word at the position without consuming it ("" at an operator).
+pub fn Parser.peek_word(mut p: Parser) -> str fails { ParseError } {
+    if p.at_eof() || p.op() != "" || p.redir_at().is_some() { return "" }
+    let e = p.word_end(false)?
+    sub(p.src, p.pos, e)
+}
+
+/// Consume the word at the position and return it.
+pub fn Parser.take_word(mut p: Parser, paren_ok: bool) -> str fails { ParseError } {
+    let e = p.word_end(paren_ok)?
+    let w = sub(p.src, p.pos, e)
+    p.pos = e
+    w
+}
+
+priv fn is_terminator(w: str) -> bool {
+    match w {
+        "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "}" => true,
+        _ => false,
+    }
+}
+
+/// True at something that ends a list: a closing reserved word, ')', or
+/// a case terminator.
+pub fn Parser.at_list_end(mut p: Parser) -> bool fails { ParseError } {
+    if p.at_eof() { return true }
+    let o = p.op()
+    if o == ")" || o == ";;" || o == ";&" || o == ";|" { return true }
+    if o != "" { return false }
+    let w = p.peek_word()?
+    if is_terminator(w) { return true }
+    if w == "end" && p.foreach_depth > 0 { return true }
+    false
+}
+
+/// Expect the reserved word `w`.
+pub fn Parser.expect_word(mut p: Parser, w: str) fails { ParseError } {
+    p.skip_separators()
+    if p.at_eof() {
+        let e = p.error("parse error: expected `$w'", true)
+        fail e
+    }
+    let got = p.peek_word()?
+    if got != w {
+        let near = if got == "" { p.op() } else { got }
+        let e = p.error("parse error near `$near'", false)
+        fail e
+    }
+    p.pos += w.len()
+}
+
+/// Parse a list of sublists.  With `one_line`, stop after the first
+/// newline at this level (top-level incremental execution).
+pub fn Parser.parse_list(mut p: Parser, one_line: bool) -> Vec<Sublist> fails { ParseError } {
+    let out: Vec<Sublist> = []
+    while true {
+        if one_line {
+            p.skip_blanks()
+            if !p.at_eof() && p.src.byte(p.pos) == '\n' {
+                if out.len() > 0 { break }
+                p.take_newline()
+                continue
+            }
+        } else {
+            p.skip_newlines()
+            // zsh accepts an empty command after then/do/else: `then; cmd`
+            if out.len() == 0 && p.op() == ";" {
+                p.pos += 1
+                continue
+            }
+        }
+        if p.at_list_end()? { break }
+        let start = p.pos
+        let sl = p.parse_sublist()?
+        sl.text = sub(p.src, start, p.pos).trim()
+        p.skip_blanks()
+        let o = p.op()
+        let stop = false
+        if o == "&" {
+            sl.bg = true
+            p.pos += 1
+        } else if o == "&|" || o == "&!" {
+            sl.bg = true
+            sl.disown = true
+            p.pos += 2
+        } else if o == ";" {
+            p.pos += 1
+        } else if o == "\n" {
+            stop = false
+        } else {
+            stop = true
+        }
+        out.push(move sl)
+        if stop { break }
+    }
+    out
+}
+
+pub fn Parser.parse_sublist(mut p: Parser) -> Sublist fails { ParseError } {
+    let pipes: Vec<Pipeline> = [p.parse_pipeline()?]
+    let ops: Vec<u8> = []
+    while true {
+        p.skip_blanks()
+        let o = p.op()
+        if o == "&&" || o == "||" {
+            p.pos += 2
+            p.skip_newlines()
+            ops.push(if o == "&&" { '&' } else { '|' })
+            pipes.push(p.parse_pipeline()?)
+        } else {
+            break
+        }
+    }
+    Sublist { pipes, ops, bg: false, disown: false, text: "" }
+}
+
+pub fn Parser.parse_pipeline(mut p: Parser) -> Pipeline fails { ParseError } {
+    let negate = false
+    let timed = false
+    while true {
+        p.skip_blanks()
+        let w = p.peek_word()?
+        if w == "!" {
+            negate = !negate
+            p.pos += 1
+        } else if w == "time" {
+            timed = true
+            p.pos += 4
+        } else {
+            break
+        }
+    }
+    let cmds: Vec<Cmd> = [p.parse_command()?]
+    let errs: Vec<bool> = []
+    while true {
+        p.skip_blanks()
+        let o = p.op()
+        if o == "|" || o == "|&" {
+            p.pos += o.len()
+            p.skip_newlines()
+            errs.push(o == "|&")
+            cmds.push(p.parse_command()?)
+        } else {
+            break
+        }
+    }
+    errs.push(false)
+    Pipeline { cmds, negate, timed, err_pipes: errs }
+}
+
+priv fn shift_pos(x: u64, old_len: u64, new_len: u64) -> u64 {
+    if new_len >= old_len { x + (new_len - old_len) } else { x - (old_len - new_len) }
+}
+
+/// Expand an alias at [start, end) if one applies.  Returns true when the
+/// source changed.
+priv fn Parser.try_alias(mut p: Parser, start: u64, end: u64, word: str) -> bool {
+    if !is_plain_word(word) { return false }
+    let value = p.aliases.get_cloned_str(word) ?? ""
+    if !p.aliases.contains_str(word) { return false }
+    // drop guards that have expired
+    let i: u64 = 0
+    while i < p.guard_names.len() {
+        if p.guard_ends[i] <= start {
+            let _ = try p.guard_names.remove(i)
+            let _ = try p.guard_ends.remove(i)
+        } else {
+            i += 1
+        }
+    }
+    if p.guard_names.contains(word) { return false }
+    let head = sub(p.src, 0, start)
+    let tail = sub(p.src, end, p.src.len())
+    head.push(value)
+    head.push(tail)
+    p.src = head
+    let old_len = end - start
+    let new_len = value.len()
+    if p.hd_nl != std.u64.MAX && p.hd_nl >= end {
+        p.hd_nl = shift_pos(p.hd_nl, old_len, new_len)
+        p.hd_next = shift_pos(p.hd_next, old_len, new_len)
+    }
+    for k in 0..p.guard_ends.len() {
+        if p.guard_ends[k] >= end { p.guard_ends[k] = shift_pos(p.guard_ends[k], old_len, new_len) }
+    }
+    p.guard_names.push(word.clone())
+    p.guard_ends.push(start + new_len)
+    true
+}
+
+pub fn Parser.parse_command(mut p: Parser) -> Cmd fails { ParseError } {
+    while true {
+        p.skip_blanks()
+        if p.at_eof() {
+            let e = p.error("parse error near end of file", true)
+            fail e
+        }
+        let o = p.op()
+        if o == "(" {
+            return p.parse_paren()?
+        }
+        if o != "" {
+            let shown = if o == "\n" { "\\n" } else { o }
+            let e = p.error("parse error near `$shown'", false)
+            fail e
+        }
+        if p.redir_at().is_some() { return p.parse_simple()? }
+        let start = p.pos
+        let end = p.word_end(false)?
+        let w = sub(p.src, start, end)
+        if p.try_alias(start, end, w) { continue }
+        match w {
+            "{" => {
+                p.pos = end
+                p.brace_depth += 1
+                let body = p.parse_list(false)?
+                p.expect_word("}")?
+                p.brace_depth -= 1
+                let redirs = p.parse_redirs()?
+                return Cmd.Group { body, redirs }
+            }
+            "if" => { p.pos = end; return p.parse_if()? }
+            "while" => { p.pos = end; return p.parse_while(false)? }
+            "until" => { p.pos = end; return p.parse_while(true)? }
+            "for" => { p.pos = end; return p.parse_for(false, false)? }
+            "foreach" => { p.pos = end; return p.parse_for(true, false)? }
+            "select" => { p.pos = end; return p.parse_for(false, true)? }
+            "repeat" => { p.pos = end; return p.parse_repeat()? }
+            "case" => { p.pos = end; return p.parse_case()? }
+            "function" => { p.pos = end; return p.parse_function()? }
+            "[[" => { p.pos = end; return p.parse_cond()? }
+            "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "}" => {
+                let e = p.error("parse error near `$w'", false)
+                fail e
+            }
+            _ => { return p.parse_simple()? }
+        }
+    }
+    let e = p.error("parse error", false)
+    fail e
+}
+
+/// '(' at command position: arithmetic '((...))', an anonymous function
+/// '() body args', or a subshell.
+priv fn Parser.parse_paren(mut p: Parser) -> Cmd fails { ParseError } {
+    let line = p.line()
+    if p.byte_at(p.pos + 1) == '(' {
+        let inner_end = try { scan_parens(p.src, p.pos + 2)? } catch { Incomplete { .. } => 0 }
+        if inner_end > 0 && p.byte_at(inner_end) == ')' {
+            let expr = sub(p.src, p.pos + 2, inner_end - 1)
+            p.pos = inner_end + 1
+            return Cmd.Arith { expr, line }
+        }
+        if inner_end == 0 {
+            // maybe unbalanced because it isn't finished yet
+            let probe = try { scan_parens(p.src, p.pos + 1)? } catch { Incomplete { .. } => 0 }
+            if probe == 0 {
+                let e = p.error("unmatched paren", true)
+                fail e
+            }
+        }
+    }
+    if is_empty_parens(p.src, p.pos) {
+        while p.src.byte(p.pos) != ')' { p.pos += 1 }
+        p.pos += 1
+        p.skip_newlines()
+        let start = p.pos
+        let cmd = p.parse_command()?
+        let text = sub(p.src, start, p.pos)
+        let body = list_of(move cmd, text)
+        let args: Vec<str> = []
+        while true {
+            p.skip_blanks()
+            if p.at_eof() || p.op() != "" || p.redir_at().is_some() { break }
+            if p.brace_depth > 0 && p.peek_word()? == "}" { break }
+            args.push(p.take_word(true)?)
+        }
+        let redirs = p.parse_redirs()?
+        return Cmd.FuncDef { names: [], body, text, anon: true, args, redirs }
+    }
+    p.pos += 1
+    let body = p.parse_list(false)?
+    p.skip_newlines()
+    if p.op() != ")" {
+        let inc = p.at_eof()
+        let e = p.error("parse error: expected `)'", inc)
+        fail e
+    }
+    p.pos += 1
+    let redirs = p.parse_redirs()?
+    Cmd.Subshell { body, redirs }
+}
+
+/// Trailing redirections after a compound command.
+pub fn Parser.parse_redirs(mut p: Parser) -> Vec<Redir> fails { ParseError } {
+    let out: Vec<Redir> = []
+    while true {
+        p.skip_blanks()
+        if p.redir_at() is .Some(r) {
+            out.push(p.parse_redir(r)?)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn Parser.parse_redir(mut p: Parser, r: RedirTok) -> Redir fails { ParseError } {
+    p.pos += r.len
+    p.skip_blanks()
+    if p.at_eof() || p.op() != "" {
+        let inc = p.at_eof()
+        let e = p.error("parse error near `${if inc { "end of file" } else { p.op() }}'", inc)
+        fail e
+    }
+    let target = p.take_word(false)?
+    if r.op == RedirOp.HereDoc {
+        let delim = unquote(target)
+        let expand = is_plain_word(target)
+        let body = p.read_heredoc(delim, r.strip_tabs)?
+        return Redir { fd: r.fd, op: r.op, target, body, expand }
+    }
+    Redir { fd: r.fd, op: r.op, target, body: "", expand: true }
+}
+
+/// Collect a here-document body for `delim` from the lines after the
+/// current one.
+priv fn Parser.read_heredoc(mut p: Parser, delim: str, strip_tabs: bool) -> str fails { ParseError } {
+    let start: u64 = 0
+    if p.hd_nl != std.u64.MAX {
+        start = p.hd_next
+    } else {
+        let nl = p.pos
+        while nl < p.src.len() && p.src.byte(nl) != '\n' { nl += 1 }
+        if nl >= p.src.len() {
+            let e = p.error("here-document", true)
+            fail e
+        }
+        p.hd_nl = nl
+        start = nl + 1
+    }
+    let body = ""
+    let i = start
+    while true {
+        if i >= p.src.len() {
+            let e = p.error("here-document", true)
+            fail e
+        }
+        let e = i
+        while e < p.src.len() && p.src.byte(e) != '\n' { e += 1 }
+        let line = sub(p.src, i, e)
+        if strip_tabs {
+            let k: u64 = 0
+            while k < line.len() && line.byte(k) == '\t' { k += 1 }
+            line = sub(line, k, line.len())
+        }
+        if line == delim {
+            p.hd_next = if e < p.src.len() { e + 1 } else { e }
+            return body
+        }
+        if e >= p.src.len() {
+            let err = p.error("here-document", true)
+            fail err
+        }
+        body.push(line)
+        body.push("\n")
+        i = e + 1
+    }
+    body
+}
+
+/// Where an assignment word's '=' is, or 0 when `w` is not NAME=,
+/// NAME+=, NAME[sub]= or NAME[sub]+=.
+pub fn assign_eq(w: str) -> u64 {
+    if w.len() == 0 || !is_name_start(w.byte(0)) { return 0 }
+    let i: u64 = 1
+    while i < w.len() && is_name_char(w.byte(i)) { i += 1 }
+    if i < w.len() && w.byte(i) == '[' {
+        let depth: u64 = 0
+        while i < w.len() {
+            let c = w.byte(i)
+            if c == '[' { depth += 1 }
+            if c == ']' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            i += 1
+        }
+        if i >= w.len() { return 0 }
+        i += 1
+    }
+    if i < w.len() && w.byte(i) == '+' { i += 1 }
+    if i < w.len() && w.byte(i) == '=' { return i }
+    0
+}
+
+/// Split the inside of an array literal "(a b c)" into raw words.
+pub fn split_array_words(s: str) -> Vec<str> fails { ParseError } {
+    let p = Parser.new(s, Map.new())
+    let out: Vec<str> = []
+    while true {
+        p.skip_newlines()
+        if p.at_eof() { break }
+        let e = p.word_end(true)?
+        if e == p.pos {
+            p.pos += 1
+            continue
+        }
+        out.push(sub(p.src, p.pos, e))
+        p.pos = e
+    }
+    out
+}
+
+pub fn parse_assign(w: str, eq: u64) -> Assign fails { ParseError } {
+    let append = eq > 0 && w.byte(eq - 1) == '+'
+    let name_end = if append { eq - 1 } else { eq }
+    let name = sub(w, 0, name_end)
+    let index = ""
+    let br = name.find("[") ?? 0
+    if br > 0 {
+        index = sub(name, br + 1, name.len() - 1)
+        name = sub(name, 0, br)
+    }
+    let value = sub(w, eq + 1, w.len())
+    if value.len() >= 2 && value.byte(0) == '(' && value.byte(value.len() - 1) == ')' {
+        let elems = split_array_words(sub(value, 1, value.len() - 1))?
+        return Assign { name, index, value: "", array: true, elems, append }
+    }
+    Assign { name, index, value, array: false, elems: [], append }
+}
+
+pub fn Parser.parse_simple(mut p: Parser) -> Cmd fails { ParseError } {
+    let line = p.line()
+    let assigns: Vec<Assign> = []
+    let words: Vec<str> = []
+    let redirs: Vec<Redir> = []
+    while true {
+        p.skip_blanks()
+        if p.at_eof() { break }
+        if p.redir_at() is .Some(r) {
+            redirs.push(p.parse_redir(r)?)
+            continue
+        }
+        if words.len() == 1 && assigns.len() == 0 && redirs.len() == 0 && is_empty_parens(p.src, p.pos) {
+            while p.src.byte(p.pos) != ')' { p.pos += 1 }
+            p.pos += 1
+            p.skip_newlines()
+            let start = p.pos
+            let cmd = p.parse_command()?
+            let text = sub(p.src, start, p.pos)
+            let body = list_of(move cmd, text)
+            return Cmd.FuncDef { names: words, body, text, anon: false, args: [], redirs: [] }
+        }
+        if p.op() != "" { break }
+        let start = p.pos
+        let e = p.word_end(words.len() > 0)?
+        let w = sub(p.src, start, e)
+        if p.brace_depth > 0 && w == "}" && (words.len() > 0 || assigns.len() > 0) { break }
+        p.pos = e
+        if words.len() == 0 {
+            let eq = assign_eq(w)
+            if eq > 0 {
+                assigns.push(parse_assign(w, eq)?)
+                continue
+            }
+        }
+        words.push(w)
+    }
+    Cmd.Simple { assigns, words, redirs, line }
+}
+
+priv fn Parser.parse_if(mut p: Parser) -> Cmd fails { ParseError } {
+    let conds: Vec<Vec<Sublist>> = [p.parse_list(false)?]
+    p.expect_word("then")?
+    let thens: Vec<Vec<Sublist>> = [p.parse_list(false)?]
+    let otherwise: Vec<Sublist> = []
+    while true {
+        p.skip_separators()
+        if p.at_eof() {
+            let e = p.error("parse error: expected `fi'", true)
+            fail e
+        }
+        let w = p.peek_word()?
+        if w == "elif" {
+            p.pos += 4
+            conds.push(p.parse_list(false)?)
+            p.expect_word("then")?
+            thens.push(p.parse_list(false)?)
+        } else if w == "else" {
+            p.pos += 4
+            otherwise = p.parse_list(false)?
+            p.expect_word("fi")?
+            break
+        } else if w == "fi" {
+            p.pos += 2
+            break
+        } else {
+            let near = if w == "" { p.op() } else { w }
+            let e = p.error("parse error near `$near'", false)
+            fail e
+        }
+    }
+    let redirs = p.parse_redirs()?
+    Cmd.If { conds, thens, otherwise, redirs }
+}
+
+priv fn Parser.parse_while(mut p: Parser, until: bool) -> Cmd fails { ParseError } {
+    let cond = p.parse_list(false)?
+    let body = p.parse_do_body(false)?
+    let redirs = p.parse_redirs()?
+    Cmd.While { cond, body, until, redirs }
+}
+
+/// A loop body: `do list done`, `{ list }`, or (for the short forms) one
+/// command.  `foreach` ends with `end`.
+priv fn Parser.parse_do_body(mut p: Parser, foreach: bool) -> Vec<Sublist> fails { ParseError } {
+    p.skip_separators()
+    if p.at_eof() {
+        let e = p.error("parse error: expected `do'", true)
+        fail e
+    }
+    let w = p.peek_word()?
+    if foreach && w != "do" && w != "{" {
+        p.foreach_depth += 1
+        let body = p.parse_list(false)?
+        p.foreach_depth -= 1
+        p.expect_word("end")?
+        return body
+    }
+    if w == "do" {
+        p.pos += 2
+        let body = p.parse_list(false)?
+        p.expect_word("done")?
+        return body
+    }
+    if w == "{" {
+        let start = p.pos
+        let cmd = p.parse_command()?
+        let text = sub(p.src, start, p.pos)
+        return list_of(move cmd, text)
+    }
+    let start = p.pos
+    let sl = p.parse_sublist()?
+    sl.text = sub(p.src, start, p.pos)
+    [sl]
+}
+
+priv fn Parser.parse_for(mut p: Parser, foreach: bool, select: bool) -> Cmd fails { ParseError } {
+    p.skip_blanks()
+    if !select && p.byte_at(p.pos) == '(' && p.byte_at(p.pos + 1) == '(' {
+        let e = try { scan_parens(p.src, p.pos + 1)? } catch {
+            Incomplete { .. } => {
+                let err = p.error("unmatched paren", true)
+                fail err
+            }
+        }
+        let inner = sub(p.src, p.pos + 2, e - 2)
+        p.pos = e
+        let parts = inner.split(";")
+        if parts.len() != 3 {
+            let err = p.error("parse error in for ((...))", false)
+            fail err
+        }
+        let body = p.parse_do_body(false)?
+        let redirs = p.parse_redirs()?
+        return Cmd.ArithFor { init: parts[0].trim(), cond: parts[1].trim(), step: parts[2].trim(), body, redirs }
+    }
+    let var = p.take_word(false)?
+    if var == "" {
+        let inc = p.at_eof()
+        let err = p.error("parse error in for", inc)
+        fail err
+    }
+    // zsh allows several variables: for k v in ...
+    let var = var
+    while !select {
+        p.skip_blanks()
+        if p.at_eof() || p.byte_at(p.pos) == '(' || p.byte_at(p.pos) == '{' || p.op() != "" { break }
+        let w = p.peek_word()?
+        if w == "in" || w == "do" || !is_ident(w) { break }
+        let _ = p.take_word(false)?
+        var = var.concat(" ").concat(w)
+    }
+    let words: Vec<str> = []
+    let has_in = false
+    p.skip_blanks()
+    if p.byte_at(p.pos) == '(' {
+        let e = try { scan_parens(p.src, p.pos + 1)? } catch {
+            Incomplete { .. } => {
+                let err = p.error("unmatched paren", true)
+                fail err
+            }
+        }
+        words = split_array_words(sub(p.src, p.pos + 1, e - 1))?
+        p.pos = e
+        has_in = true
+    } else {
+        p.skip_newlines()
+        if p.peek_word()? == "in" {
+            p.pos += 2
+            has_in = true
+            while true {
+                p.skip_blanks()
+                if p.at_eof() || p.op() != "" { break }
+                words.push(p.take_word(true)?)
+            }
+        }
+    }
+    let body = p.parse_do_body(foreach)?
+    let redirs = p.parse_redirs()?
+    if select { return Cmd.Select { var, words, has_in, body, redirs } }
+    Cmd.For { var, words, has_in, body, redirs }
+}
+
+priv fn Parser.parse_repeat(mut p: Parser) -> Cmd fails { ParseError } {
+    p.skip_blanks()
+    let count = p.take_word(false)?
+    let body = p.parse_do_body(false)?
+    let redirs = p.parse_redirs()?
+    Cmd.Repeat { count, body, redirs }
+}
+
+priv fn Parser.parse_case(mut p: Parser) -> Cmd fails { ParseError } {
+    p.skip_blanks()
+    let word = p.take_word(false)?
+    p.skip_newlines()
+    let brace = p.peek_word()? == "{"
+    if brace {
+        p.pos += 1
+    } else {
+        p.expect_word("in")?
+    }
+    let items: Vec<CaseItem> = []
+    while true {
+        p.skip_newlines()
+        if p.at_eof() {
+            let e = p.error("parse error: expected `esac'", true)
+            fail e
+        }
+        let w = p.peek_word()?
+        if (!brace && w == "esac") || (brace && w == "}") {
+            p.pos += w.len()
+            break
+        }
+        if p.op() == "(" { p.pos += 1 }
+        let pats: Vec<str> = []
+        while true {
+            p.skip_blanks()
+            if p.at_eof() {
+                let e = p.error("parse error in case", true)
+                fail e
+            }
+            let e = p.word_end(false)?
+            if e > p.pos {
+                pats.push(sub(p.src, p.pos, e))
+                p.pos = e
+            }
+            p.skip_blanks()
+            let o = p.op()
+            if o == "|" {
+                p.pos += 1
+            } else if o == ")" {
+                p.pos += 1
+                break
+            } else {
+                let inc = p.at_eof()
+                let err = p.error("parse error in case pattern", inc)
+                fail err
+            }
+        }
+        let body = p.parse_list(false)?
+        p.skip_newlines()
+        let o = p.op()
+        let term: u8 = 0
+        if o == ";;" {
+            p.pos += 2
+        } else if o == ";&" {
+            p.pos += 2
+            term = 1
+        } else if o == ";|" {
+            p.pos += 2
+            term = 2
+        }
+        items.push(CaseItem { pats, body, term })
+    }
+    let redirs = p.parse_redirs()?
+    Cmd.Case { word, items, redirs }
+}
+
+priv fn Parser.parse_function(mut p: Parser) -> Cmd fails { ParseError } {
+    let names: Vec<str> = []
+    while true {
+        p.skip_blanks()
+        if p.at_eof() || p.op() != "" { break }
+        let w = p.peek_word()?
+        if w == "{" { break }
+        names.push(p.take_word(false)?)
+    }
+    p.skip_blanks()
+    if is_empty_parens(p.src, p.pos) {
+        while p.src.byte(p.pos) != ')' { p.pos += 1 }
+        p.pos += 1
+    }
+    p.skip_newlines()
+    let start = p.pos
+    let cmd = p.parse_command()?
+    let text = sub(p.src, start, p.pos)
+    let body = list_of(move cmd, text)
+    if names.len() == 0 {
+        let args: Vec<str> = []
+        return Cmd.FuncDef { names, body, text, anon: true, args, redirs: [] }
+    }
+    Cmd.FuncDef { names, body, text, anon: false, args: [], redirs: [] }
+}
+
+priv fn Parser.parse_cond(mut p: Parser) -> Cmd fails { ParseError } {
+    let line = p.line()
+    let words: Vec<str> = []
+    while true {
+        p.skip_newlines()
+        if p.at_eof() {
+            let e = p.error("parse error: expected `]]'", true)
+            fail e
+        }
+        let c = p.src.byte(p.pos)
+        let n = p.byte_at(p.pos + 1)
+        if c == ']' && n == ']' && (p.pos + 2 >= p.src.len() || is_meta(p.src.byte(p.pos + 2))) {
+            p.pos += 2
+            break
+        }
+        let after_op = words.len() > 0 && (words[words.len() - 1] == "==" || words[words.len() - 1] == "=" || words[words.len() - 1] == "!=" || words[words.len() - 1] == "=~")
+        if (c == '(' || c == ')') && !(after_op && c == '(') {
+            words.push(if c == '(' { "(" } else { ")" })
+            p.pos += 1
+            continue
+        }
+        if (c == '&' && n == '&') || (c == '|' && n == '|') {
+            words.push(sub(p.src, p.pos, p.pos + 2))
+            p.pos += 2
+            continue
+        }
+        if c == '<' || c == '>' {
+            words.push(sub(p.src, p.pos, p.pos + 1))
+            p.pos += 1
+            continue
+        }
+        let e = p.word_end(true)?
+        if e == p.pos {
+            let err = p.error("parse error in [[ ]]", false)
+            fail err
+        }
+        words.push(sub(p.src, p.pos, e))
+        p.pos = e
+    }
+    let redirs = p.parse_redirs()?
+    if redirs.len() > 0 {
+        let e = p.error("parse error: redirection after [[ ]]", false)
+        fail e
+    }
+    Cmd.Cond { words, line }
+}
+
+/// Parse the next top-level line.  `.None` at the end of the text.
+pub fn Parser.next_line(mut p: Parser) -> Option<Vec<Sublist>> fails { ParseError } {
+    p.skip_newlines()
+    if p.at_eof() { return .None }
+    let list = p.parse_list(true)?
+    p.skip_blanks()
+    if !p.at_eof() && p.src.byte(p.pos) == '\n' {
+        p.take_newline()
+        return .Some(list)
+    }
+    if !p.at_eof() && p.src.byte(p.pos) != '\n' && list.len() == 0 {
+        let o = p.op()
+        let near = if o == "" { p.peek_word()? } else { o }
+        let e = p.error("parse error near `$near'", false)
+        fail e
+    }
+    if !p.at_eof() && p.src.byte(p.pos) != '\n' && p.op() != "" {
+        let o = p.op()
+        let e = p.error("parse error near `$o'", false)
+        fail e
+    }
+    if !p.at_eof() && p.src.byte(p.pos) != '\n' {
+        let w = p.peek_word()?
+        if is_terminator(w) {
+            let e = p.error("parse error near `$w'", false)
+            fail e
+        }
+    }
+    .Some(list)
+}
+
+/// Parse a whole text.
+pub fn parse_all(src: str, aliases: Map<str, str>) -> Vec<Sublist> fails { ParseError } {
+    let p = Parser.new(src, aliases.clone())
+    let out: Vec<Sublist> = []
+    while p.next_line()? is .Some(l) {
+        for sl in move l { out.push(sl) }
+    }
+    out
+}

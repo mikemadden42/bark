@@ -1,0 +1,82 @@
+namespace bark
+
+priv fn words_of(l: Vec<Sublist>) -> Vec<str> {
+    let out: Vec<str> = []
+    for sl in l {
+        for pl in sl.pipes {
+            for c in pl.cmds {
+                if c is Cmd.Simple { words, .. } {
+                    for w in words { out.push(w.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+test "simple words and quoting" {
+    let l = parse_all("echo 'a b' \"c $$d\" e\\ f $$(ls -l) $${x:-y}", Map.new())?
+    let w = words_of(l)
+    assert w.len() == 6
+    assert w[1] == "'a b'"
+    assert w[4] == "$$(ls -l)"
+}
+
+test "lists and pipelines" {
+    let l = parse_all("a | b && c || d; e &\nf", Map.new())?
+    assert l.len() == 3
+    assert l[0].pipes.len() == 3
+    assert l[0].pipes[0].cmds.len() == 2
+    assert l[1].bg
+}
+
+test "compound commands" {
+    let l = parse_all("if true; then echo y; elif x; then z; else w; fi\nfor i in 1 2 3; do echo $$i; done\nwhile false; do :; done\ncase $$x in a|b) echo ab;; *) echo other;; esac\nf() { echo hi }\n[[ -n $$x && $$y == a* ]]\n(( x = 1 + 2 ))\n{ echo a; echo b } > out", Map.new())?
+    assert l.len() == 8
+}
+
+test "here documents" {
+    let l = parse_all("cat <<EOF\nhello\nworld\nEOF\necho after", Map.new())?
+    assert l.len() == 2
+    let c = l[0].pipes[0].cmds[0].clone()
+    if c is Cmd.Simple { redirs, .. } {
+        assert redirs[0].body == "hello\nworld\n"
+    } else {
+        assert false
+    }
+}
+
+test "incomplete input is reported" {
+    let r = try parse_all("if true; then", Map.new())
+    assert r.is_err()
+    if r is .Err(e) { assert e.incomplete }
+    let q = try parse_all("echo 'abc", Map.new())
+    if q is .Err(e) { assert e.incomplete } else { assert false }
+}
+
+test "aliases expand at command position" {
+    let a: Map<str, str> = Map.new()
+    a.insert("ll", "ls -l")
+    a.insert("ls", "ls -G")
+    let l = parse_all("ll foo; echo ll", a)?
+    let w = words_of(l)
+    assert w.len() == 6
+    assert w[0] == "ls"
+    assert w[1] == "-G"
+    assert w[2] == "-l"
+    assert w[5] == "ll"
+}
+
+test "array assignment" {
+    let l = parse_all("arr=(a 'b c' d) x+=1 cmd", Map.new())?
+    let c = l[0].pipes[0].cmds[0].clone()
+    if c is Cmd.Simple { assigns, words, .. } {
+        assert assigns.len() == 2
+        assert assigns[0].array
+        assert assigns[0].elems.len() == 3
+        assert assigns[1].append
+        assert words.len() == 1
+    } else {
+        assert false
+    }
+}

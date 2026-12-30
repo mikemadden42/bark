@@ -1,0 +1,1366 @@
+// exec.blood — running parsed commands, after zsh's Src/exec.c and
+// Src/loop.c.
+//
+// Control flow (break, continue, return, exit, errors) unwinds through
+// flags on the Shell — breaks, contflag, retflag, exiting, errflag — exactly
+// as zsh's executor does with its globals of the same names.
+namespace bark
+
+pub const SIGINT: i32 = 2
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+
+pub fn sig_cont() -> i32 { if std.os.target() is .Linux { 18 } else { 19 } }
+pub fn sig_tstp() -> i32 { if std.os.target() is .Linux { 20 } else { 18 } }
+pub fn sig_pipe() -> i32 { 13 }
+
+/// True when execution of the current list must stop.
+pub fn Shell.should_stop(sh: Shell) -> bool {
+    sh.breaks > 0 || sh.contflag || sh.retflag || sh.exiting || sh.errflag
+}
+
+/// After fork, in the child: no job control, no interactivity.
+pub fn Shell.become_child(mut sh: Shell) needs { Sys } {
+    sh.in_child = true
+    sh.interactive = false
+    sh.job_control = false
+    sh.jobs = []
+    Sys.child_signals()
+}
+
+/// Leave a forked child with `code`, running its EXIT trap first.
+pub fn Shell.child_exit(mut sh: Shell, code: i32) needs { Sys } {
+    run_exit_trap(mut sh)
+    Sys.exit(code)
+}
+
+pub fn run_exit_trap(mut sh: Shell) needs { Sys } {
+    if sh.traps.get_cloned_str("EXIT") is .Some(code) {
+        let _ = sh.traps.shift_remove("EXIT")
+        let saved = sh.status
+        let _ = run_string(mut sh, code, "trap")
+        sh.status = saved
+    }
+}
+
+/// Run caught-signal traps that fired since the last check.
+pub fn run_pending_traps(mut sh: Shell) needs { Sys } {
+    while true {
+        let sig = Sys.trap_pending()
+        if sig <= 0 { break }
+        let name = signal_name(sig)
+        if sh.traps.get_cloned_str(name) is .Some(code) {
+            let saved = sh.status
+            let _ = run_string(mut sh, code, "trap")
+            sh.status = saved
+        }
+    }
+}
+
+// ---------- lists ----------
+
+pub fn exec_list(mut sh: Shell, list: Vec<Sublist>) -> i32 needs { Sys } {
+    for sl in list {
+        if sh.should_stop() { break }
+        exec_sublist(mut sh, sl)
+        run_pending_traps(mut sh)
+    }
+    sh.status
+}
+
+/// Run a list as a condition (errexit off).
+pub fn exec_cond_list(mut sh: Shell, list: Vec<Sublist>) -> i32 needs { Sys } {
+    sh.noerrexit += 1
+    let s = exec_list(mut sh, list)
+    sh.noerrexit -= 1
+    s
+}
+
+pub fn exec_sublist(mut sh: Shell, sl: Sublist) needs { Sys } {
+    if sl.bg {
+        run_background(mut sh, sl)
+        return
+    }
+    let n = sl.pipes.len()
+    let status: i32 = 0
+    let i: u64 = 0
+    let last_run: u64 = 0
+    while i < n {
+        let final_pipe = i + 1 == n
+        if !final_pipe { sh.noerrexit += 1 }
+        status = exec_pipeline(mut sh, sl.pipes[i])
+        if !final_pipe { sh.noerrexit -= 1 }
+        last_run = i
+        if sh.should_stop() { break }
+        let next = i + 1
+        while next < n {
+            let op = sl.ops[next - 1]
+            if (op == '&' && status == 0) || (op == '|' && status != 0) { break }
+            next += 1
+        }
+        i = next
+    }
+    sh.status = status
+    if status != 0 && last_run + 1 == n && sh.noerrexit == 0 && !sl.pipes[last_run].negate && !sh.should_stop() {
+        if sh.traps.get_cloned_str("ZERR") is .Some(code) {
+            let _ = run_string(mut sh, code, "trap")
+            sh.status = status
+        }
+        if sh.opt("errexit") {
+            sh.exiting = true
+            sh.exit_code = status
+        } else if sh.opt("errreturn") {
+            if sh.func_depth > 0 {
+                sh.retflag = true
+            } else if !sh.interactive {
+                sh.exiting = true
+                sh.exit_code = status
+            }
+        }
+    }
+}
+
+priv fn run_background(mut sh: Shell, sl: Sublist) needs { Sys } {
+    let pid = Sys.fork()
+    if pid < 0 {
+        sh.error("fork failed: ${strerror(0 - pid)}")
+        sh.status = 1
+        return
+    }
+    if pid == 0 {
+        let jc = sh.job_control
+        sh.become_child()
+        if jc {
+            let _ = Sys.setpgid(0, 0)
+        } else {
+            // without job control, background jobs read /dev/null
+            let fd = Sys.open("/dev/null", OPEN_READ, 0)
+            if fd >= 0 {
+                let _ = Sys.dup2(fd, 0)
+                let _ = Sys.close(fd)
+            }
+        }
+        let fg = Sublist { pipes: sl.pipes.clone(), ops: sl.ops.clone(), bg: false, disown: false, text: sl.text.clone() }
+        exec_sublist(mut sh, fg)
+        sh.child_exit(sh.status)
+    }
+    if sh.job_control { let _ = Sys.setpgid(pid, pid) }
+    sh.last_bg = pid
+    if !sl.disown {
+        let id = sh.add_job(pid, [pid], sl.text, JobState.Running)
+        if sh.interactive { fd_write(2, "[$id] $pid\n") }
+    }
+    sh.status = 0
+}
+
+// ---------- pipelines ----------
+
+pub fn exec_pipeline(mut sh: Shell, pl: Pipeline) -> i32 needs { Sys } {
+    let t0 = now_ms()
+    let times0: [i64; 2] = [0, 0]
+    if pl.timed { Sys.child_times(mut times0) }
+    if pl.negate { sh.noerrexit += 1 }
+    let status = if pl.cmds.len() == 1 {
+        let s = exec_cmd(mut sh, pl.cmds[0])
+        sh.pipestatus = [s]
+        s
+    } else {
+        exec_pipe(mut sh, pl)
+    }
+    if pl.negate {
+        sh.noerrexit -= 1
+        status = if status == 0 { 1 } else { 0 }
+    }
+    if pl.timed {
+        let times1: [i64; 2] = [0, 0]
+        Sys.child_times(mut times1)
+        let wall = now_ms() - t0
+        let user = times1[0] - times0[0]
+        let sys = times1[1] - times0[1]
+        let cpu = if wall > 0 { (user + sys) / 10 / wall } else { 0 }
+        let text = pipeline_text(pl)
+        fd_write(2, "$text  ${fmt_secs(user / 1000)}s user ${fmt_secs(sys / 1000)}s system $cpu% cpu ${fmt_secs3(wall)} total\n")
+    }
+    sh.status = status
+    status
+}
+
+priv fn fmt_secs(ms: i64) -> str {
+    let s = ms / 1000
+    let frac = (ms % 1000) / 10
+    if frac < 10 { "$s.0$frac" } else { "$s.$frac" }
+}
+
+priv fn fmt_secs3(ms: i64) -> str {
+    let s = ms / 1000
+    let frac = ms % 1000
+    if frac < 10 { "$s.00$frac" } else if frac < 100 { "$s.0$frac" } else { "$s.$frac" }
+}
+
+priv fn pipeline_text(pl: Pipeline) -> str {
+    let parts: Vec<str> = []
+    for c in pl.cmds { parts.push(cmd_text(c)) }
+    std.text.join(parts, " | ")
+}
+
+/// A short source-like rendering of a command, for job listings.
+pub fn cmd_text(c: Cmd) -> str {
+    match c {
+        .Simple { assigns, words, .. } => {
+            let parts: Vec<str> = []
+            for a in assigns { parts.push("${a.name}=${a.value}") }
+            for w in words { parts.push(w.clone()) }
+            std.text.join(parts, " ")
+        }
+        .Subshell { .. } => "(...)",
+        .Group { .. } => "{...}",
+        .If { .. } => "if",
+        .While { until, .. } => if until { "until" } else { "while" },
+        .For { .. } | .ArithFor { .. } => "for",
+        .Select { .. } => "select",
+        .Repeat { .. } => "repeat",
+        .Case { .. } => "case",
+        .FuncDef { .. } => "function",
+        .Cond { .. } => "[[ ... ]]",
+        .Arith { expr, .. } => "(($expr))",
+    }
+}
+
+/// Whether the final element of a pipeline can run in the shell itself
+/// (zsh runs builtins, functions and compound commands there).
+priv fn runs_in_shell(sh: Shell, c: Cmd) -> bool {
+    match c {
+        .Simple { words, .. } => {
+            if words.len() == 0 { return true }
+            let w = words[0].clone()
+            if !is_plain_word(w) { return false }
+            sh.funcs.contains_str(w) || is_builtin(w)
+        }
+        .Subshell { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn exec_pipe(mut sh: Shell, pl: Pipeline) -> i32 needs { Sys } {
+    let n = pl.cmds.len()
+    let last_in_shell = runs_in_shell(sh, pl.cmds[n - 1])
+    let jc = sh.job_control && !last_in_shell
+    let pids: Vec<i32> = []
+    let pgid: i32 = 0
+    let prev_read: i32 = -1
+    let last_status: i32 = 0
+    for i in 0..n {
+        let is_last = i + 1 == n
+        let fds: [i32; 2] = [-1, -1]
+        if !is_last {
+            if Sys.pipe(mut fds) < 0 {
+                sh.error("pipe failed")
+                return 1
+            }
+        }
+        if is_last && last_in_shell {
+            let saved0 = Sys.save_fd(0)
+            if prev_read >= 0 {
+                let _ = Sys.dup2(prev_read, 0)
+                let _ = Sys.close(prev_read)
+            }
+            last_status = exec_cmd(mut sh, pl.cmds[i])
+            if saved0 >= 0 {
+                let _ = Sys.dup2(saved0, 0)
+                let _ = Sys.close(saved0)
+            }
+            continue
+        }
+        let pid = Sys.fork()
+        if pid < 0 {
+            sh.error("fork failed: ${strerror(0 - pid)}")
+            return 1
+        }
+        if pid == 0 {
+            sh.become_child()
+            if jc {
+                let _ = Sys.setpgid(0, if pgid == 0 { 0 } else { pgid })
+            }
+            if prev_read >= 0 {
+                let _ = Sys.dup2(prev_read, 0)
+                let _ = Sys.close(prev_read)
+            }
+            if !is_last {
+                let _ = Sys.dup2(fds[1], 1)
+                if pl.err_pipes[i] { let _ = Sys.dup2(fds[1], 2) }
+                let _ = Sys.close(fds[1])
+                let _ = Sys.close(fds[0])
+            }
+            let s = exec_cmd(mut sh, pl.cmds[i])
+            sh.child_exit(s)
+        }
+        if jc {
+            if pgid == 0 { pgid = pid }
+            let _ = Sys.setpgid(pid, pgid)
+        }
+        pids.push(pid)
+        if prev_read >= 0 { let _ = Sys.close(prev_read) }
+        if !is_last {
+            let _ = Sys.close(fds[1])
+            prev_read = fds[0]
+        }
+    }
+    let job = Job {
+        id: 0, pgid: if jc { pgid } else { 0 }, pids: pids.clone(), alive: Vec.filled(pids.len(), true),
+        statuses: Vec.filled(pids.len(), 0), text: pipeline_text(pl), state: JobState.Running,
+        status: 0, notified: false, disowned: false,
+    }
+    let st = sh.wait_fg(job)
+    if last_in_shell {
+        sh.pipestatus.push(last_status)
+        st = last_status
+        if sh.opt("pipefail") {
+            for s in sh.pipestatus {
+                if s != 0 { st = s }
+            }
+        }
+    }
+    st
+}
+
+// ---------- commands ----------
+
+pub fn exec_cmd(mut sh: Shell, c: Cmd) -> i32 needs { Sys } {
+    if sh.errflag { return 1 }
+    let s = match c {
+        .Simple { assigns, words, redirs, line } => exec_simple(mut sh, assigns, words, redirs, line),
+        .Subshell { body, redirs } => exec_subshell(mut sh, body, redirs),
+        .FuncDef { names, body, text, anon, args, redirs } => exec_funcdef(mut sh, names, body, text, anon, args, redirs),
+        .Cond { words, line } => {
+            sh.lineno = line
+            if sh.opt("xtrace") { fd_write(2, "${xtrace_prefix(mut sh)}[[ ${std.text.join(words, " ")} ]]\n") }
+            eval_cond(mut sh, words)
+        }
+        .Arith { expr, line } => {
+            sh.lineno = line
+            let text = expand_arith_text(mut sh, expr)
+            if sh.opt("xtrace") { fd_write(2, "${xtrace_prefix(mut sh)}(($text))\n") }
+            let v = arith_num(mut sh, text)
+            if sh.errflag { 2 } else if v.truthy() { 0 } else { 1 }
+        }
+        _ => {
+            let redirs = compound_redirs(c)
+            if redirs.len() == 0 {
+                exec_compound(mut sh, c)
+            } else {
+                let saved = apply_redirs(mut sh, redirs, true)
+                if saved is .Some(sv) {
+                    let st = exec_compound(mut sh, c)
+                    restore_redirs(sv)
+                    st
+                } else {
+                    1
+                }
+            }
+        }
+    }
+    sh.status = s
+    s
+}
+
+priv fn compound_redirs(c: Cmd) -> Vec<Redir> {
+    match c {
+        .Group { redirs, .. } | .If { redirs, .. } | .While { redirs, .. } | .For { redirs, .. } | .ArithFor { redirs, .. } | .Select { redirs, .. } | .Repeat { redirs, .. } | .Case { redirs, .. } => redirs.clone(),
+        _ => [],
+    }
+}
+
+/// Run a compound command (its redirections already applied).
+priv fn exec_compound(mut sh: Shell, c: Cmd) -> i32 needs { Sys } {
+    match c {
+        .Group { body, .. } => exec_list(mut sh, body),
+        .If { conds, thens, otherwise, .. } => exec_if(mut sh, conds, thens, otherwise),
+        .While { cond, body, until, .. } => exec_while(mut sh, cond, body, until),
+        .For { var, words, has_in, body, .. } => exec_for(mut sh, var, words, has_in, body),
+        .ArithFor { init, cond, step, body, .. } => exec_arith_for(mut sh, init, cond, step, body),
+        .Select { var, words, has_in, body, .. } => exec_select(mut sh, var, words, has_in, body),
+        .Repeat { count, body, .. } => exec_repeat(mut sh, count, body),
+        .Case { word, items, .. } => exec_case(mut sh, word, items),
+        _ => 0,
+    }
+}
+
+/// Call a function with redirections applied around it.
+priv fn call_with_redirs(mut sh: Shell, redirs: Vec<Redir>, name: str, argv: Vec<str>, builtin: bool) -> i32 needs { Sys } {
+    let saved = apply_redirs(mut sh, redirs, true)
+    if saved is .Some(sv) {
+        let st = if builtin { run_builtin(mut sh, name, argv) } else { call_function(mut sh, name, argv) }
+        restore_redirs(sv)
+        return st
+    }
+    1
+}
+
+priv fn exec_subshell(mut sh: Shell, body: Vec<Sublist>, redirs: Vec<Redir>) -> i32 needs { Sys } {
+    let pid = Sys.fork()
+    if pid < 0 {
+        sh.error("fork failed")
+        return 1
+    }
+    if pid == 0 {
+        let jc = sh.job_control
+        sh.become_child()
+        if jc {
+            let _ = Sys.setpgid(0, 0)
+        }
+        let saved = apply_redirs(mut sh, redirs, false)
+        if saved.is_none() { sh.child_exit(1) }
+        let s = exec_list(mut sh, body)
+        sh.child_exit(if sh.exiting { sh.exit_code } else { s })
+    }
+    if sh.job_control { let _ = Sys.setpgid(pid, pid) }
+    let job = Job {
+        id: 0, pgid: if sh.job_control { pid } else { 0 }, pids: [pid], alive: [true], statuses: [0],
+        text: "(...)", state: JobState.Running, status: 0, notified: false, disowned: false,
+    }
+    sh.wait_fg(job)
+}
+
+/// Loop bookkeeping after a body ran: true when the loop must end.
+priv fn loop_done(mut sh: Shell) -> bool {
+    if sh.breaks > 0 {
+        sh.breaks -= 1
+        if sh.breaks > 0 || !sh.contflag { return true }
+        sh.contflag = false
+        return false
+    }
+    sh.retflag || sh.exiting || sh.errflag
+}
+
+priv fn exec_if(mut sh: Shell, conds: Vec<Vec<Sublist>>, thens: Vec<Vec<Sublist>>, otherwise: Vec<Sublist>) -> i32 needs { Sys } {
+    for i in 0..conds.len() {
+        let c = exec_cond_list(mut sh, conds[i])
+        if sh.should_stop() { return sh.status }
+        if c == 0 { return exec_list(mut sh, thens[i]) }
+    }
+    if otherwise.len() > 0 { return exec_list(mut sh, otherwise) }
+    0
+}
+
+priv fn exec_while(mut sh: Shell, cond: Vec<Sublist>, body: Vec<Sublist>, until: bool) -> i32 needs { Sys } {
+    let status: i32 = 0
+    sh.loop_depth += 1
+    while true {
+        let c = exec_cond_list(mut sh, cond)
+        if sh.should_stop() {
+            if loop_done(mut sh) { break }
+            continue
+        }
+        if (c == 0) == until { break }
+        status = exec_list(mut sh, body)
+        if loop_done(mut sh) { break }
+        if Sys.sigint_pending() > 0 && sh.interactive {
+            sh.errflag = true
+            break
+        }
+    }
+    sh.loop_depth -= 1
+    status
+}
+
+priv fn exec_for(mut sh: Shell, var: str, words: Vec<str>, has_in: bool, body: Vec<Sublist>) -> i32 needs { Sys } {
+    let items = if has_in { expand_words(mut sh, words, true) } else { sh.positional.clone() }
+    if sh.errflag { return 1 }
+    let status: i32 = 0
+    sh.loop_depth += 1
+    // zsh allows several loop variables: for a b in 1 2 3 4
+    let vars = var.split(" ")
+    let i: u64 = 0
+    while i < items.len() {
+        let ok = true
+        for v in vars {
+            let val = if i < items.len() { items[i].clone() } else { "" }
+            if !sh.set(v, val) { ok = false }
+            i += 1
+        }
+        if !ok { break }
+        status = exec_list(mut sh, body)
+        if loop_done(mut sh) { break }
+    }
+    sh.loop_depth -= 1
+    status
+}
+
+priv fn exec_arith_for(mut sh: Shell, init: str, cond: str, step: str, body: Vec<Sublist>) -> i32 needs { Sys } {
+    let status: i32 = 0
+    if init != "" { let _ = arith_eval(mut sh, expand_arith_text(mut sh, init)) }
+    sh.loop_depth += 1
+    while !sh.errflag {
+        if cond != "" {
+            let c = arith_eval(mut sh, expand_arith_text(mut sh, cond))
+            if c == 0 || sh.errflag { break }
+        }
+        status = exec_list(mut sh, body)
+        if loop_done(mut sh) { break }
+        if step != "" { let _ = arith_eval(mut sh, expand_arith_text(mut sh, step)) }
+    }
+    sh.loop_depth -= 1
+    status
+}
+
+priv fn exec_repeat(mut sh: Shell, count: str, body: Vec<Sublist>) -> i32 needs { Sys } {
+    let n = arith_eval(mut sh, expand_one(mut sh, count))
+    let status: i32 = 0
+    sh.loop_depth += 1
+    let k: i64 = 0
+    while k < n && !sh.errflag {
+        status = exec_list(mut sh, body)
+        if loop_done(mut sh) { break }
+        k += 1
+    }
+    sh.loop_depth -= 1
+    status
+}
+
+priv fn exec_select(mut sh: Shell, var: str, words: Vec<str>, has_in: bool, body: Vec<Sublist>) -> i32 needs { Sys } {
+    let items = if has_in { expand_words(mut sh, words, true) } else { sh.positional.clone() }
+    if items.len() == 0 { return 0 }
+    let status: i32 = 0
+    sh.loop_depth += 1
+    while true {
+        fd_write(2, select_menu(items))
+        let ps3 = if sh.is_set("PS3") { sh.get("PS3") } else { "?# " }
+        fd_write(2, expand_prompt(mut sh, ps3).text)
+        let line = read_line_fd(0)
+        if line is .Some(l) {
+            let reply = l.trim()
+            let _ = sh.set("REPLY", reply)
+            let n = std.num.parse_u64(reply) ?? 0
+            let _ = sh.set(var, if n >= 1 && n <= items.len() { items[n - 1].clone() } else { "" })
+            if reply == "" { continue }
+            status = exec_list(mut sh, body)
+            if loop_done(mut sh) { break }
+        } else {
+            fd_write(2, "\n")
+            break
+        }
+    }
+    sh.loop_depth -= 1
+    status
+}
+
+/// The select menu: "N) item" entries in columns, filled down first.
+priv fn select_menu(items: Vec<str>) -> str needs { Sys } {
+    let entries: Vec<str> = []
+    let w: u64 = 0
+    for i in 0..items.len() {
+        let e = "${i + 1}) ${items[i]}"
+        w = std.num.max(w, std.text.str_width(e))
+        entries.push(e)
+    }
+    let colw = w + 2
+    let cols = std.num.max(Sys.term_width(), 1).to_u64()
+    let ncols = std.num.max(cols / colw, 1)
+    let nrows = (entries.len() + ncols - 1) / ncols
+    let out = ""
+    for r in 0..nrows {
+        for c in 0..ncols {
+            let k = c * nrows + r
+            if k >= entries.len() { continue }
+            out.push(entries[k])
+            out.push(std.text.repeat(" ", colw - std.text.str_width(entries[k])))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Read one line from `fd` (without the newline).  `.None` at EOF.
+pub fn read_line_fd(fd: i32) -> Option<str> needs { Sys } {
+    let out = std.bytes.Bytes.new()
+    let b = std.Vec.zeroed_u8(1)
+    let got = false
+    while true {
+        let n = Sys.read(fd, mut b)
+        if n <= 0 { break }
+        got = true
+        if b[0] == '\n' { return .Some(bytes_to_str(out.view_of())) }
+        out.push_byte(b[0])
+    }
+    if got { .Some(bytes_to_str(out.view_of())) } else { .None }
+}
+
+priv fn exec_case(mut sh: Shell, word: str, items: Vec<CaseItem>) -> i32 needs { Sys } {
+    let w = expand_one(mut sh, word)
+    let ext = sh.opt("extendedglob")
+    let status: i32 = 0
+    let i: u64 = 0
+    let fall = false
+    while i < items.len() {
+        let item = items[i].clone()
+        let hit = fall
+        if !hit {
+            for p in item.pats {
+                let pat = expand_pattern_word(mut sh, p)
+                if pattern_match(pat, w, ext) {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit {
+            status = exec_list(mut sh, item.body)
+            if sh.should_stop() { return status }
+            if item.term == 0 { return status }
+            fall = item.term == 1
+        }
+        i += 1
+    }
+    status
+}
+
+priv fn exec_funcdef(mut sh: Shell, names: Vec<str>, body: Vec<Sublist>, text: str, anon: bool, args: Vec<str>, redirs: Vec<Redir>) -> i32 needs { Sys } {
+    if anon {
+        let argv = expand_words(mut sh, args, true)
+        if sh.errflag { return 1 }
+        let name = "(anon)"
+        sh.funcs.insert(name.clone(), Func { body: body.clone(), text: text.clone() })
+        let full: Vec<str> = [name.clone()]
+        for a in argv { full.push(a.clone()) }
+        let s = call_with_redirs(mut sh, redirs, name, full, false)
+        let _ = sh.funcs.shift_remove(name)
+        return s
+    }
+    for n in names {
+        let name = expand_one(mut sh, n)
+        sh.funcs.insert(name, Func { body: body.clone(), text: text.clone() })
+    }
+    0
+}
+
+/// Call shell function `name` with argv (argv[0] is the name).
+pub fn call_function(mut sh: Shell, name: str, argv: Vec<str>) -> i32 needs { Sys } {
+    let f = if sh.funcs.get_cloned_str(name) is .Some(x) { x } else { return 127 }
+    if sh.func_depth >= 500 {
+        sh.error("$name: maximum nested function level reached; increase FUNCNEST?")
+        sh.errflag = true
+        return 1
+    }
+    let args: Vec<str> = []
+    for k in 1..argv.len() { args.push(argv[k].clone()) }
+    let saved_pos = std.mem.replace(mut sh.positional, args)
+    let saved_arg0 = sh.arg0.clone()
+    if sh.opt("functionargzero") { sh.arg0 = name.clone() }
+    let saved_opts = sh.opts.clone()
+    sh.opts.insert("localoptions", false)
+    let saved_loop = sh.loop_depth
+    sh.loop_depth = 0
+    sh.push_scope()
+    sh.func_depth += 1
+    sh.func_stack.push(name.clone())
+    // an EXIT trap set inside a function runs when the function returns
+    let outer_exit = sh.traps.shift_remove("EXIT")
+    let status = exec_list(mut sh, f.body)
+    if sh.retflag {
+        sh.retflag = false
+        status = sh.status
+    }
+    if sh.traps.shift_remove("EXIT") is .Some(code) {
+        let saved_status = status
+        let _ = run_string(mut sh, code, "trap")
+        status = saved_status
+    }
+    if outer_exit is .Some(o) { sh.traps.insert("EXIT", o) }
+    let _ = try sh.func_stack.pop()
+    sh.func_depth -= 1
+    sh.pop_scope()
+    sh.loop_depth = saved_loop
+    if sh.opt("localoptions") { sh.opts = saved_opts }
+    sh.positional = saved_pos
+    sh.arg0 = saved_arg0
+    sh.status = status
+    status
+}
+
+// ---------- simple commands ----------
+
+/// The PS4 prefix for xtrace lines.
+pub fn xtrace_prefix(mut sh: Shell) -> str needs { Sys } {
+    let ps4 = if sh.is_set("PS4") { sh.get("PS4") } else { "+%N:%i> " }
+    expand_prompt(mut sh, ps4).text
+}
+
+/// Perform assignments.  Returns false on error.
+pub fn do_assigns(mut sh: Shell, assigns: Vec<Assign>) -> bool needs { Sys } {
+    for a in assigns {
+        if !is_ident(a.name) {
+            sh.error("not an identifier: ${a.name}")
+            return false
+        }
+        if a.array {
+            let items = expand_array_elems(mut sh, a.elems)
+            if sh.errflag { return false }
+            if sh.opt("xtrace") { fd_write(2, "${xtrace_prefix(mut sh)}${a.name}=( ${std.text.join(items, " ")} )\n") }
+            let is_assoc = sh.find_var(a.name) is .Some(v) && v.value is .Assoc(_)
+            if is_assoc {
+                let m: Map<str, str> = if a.append { if sh.get_value(a.name) is .Some(.Assoc(old)) { old } else { Map.new() } } else { Map.new() }
+                let k: u64 = 0
+                while k + 1 < items.len() {
+                    m.insert(items[k].clone(), items[k + 1].clone())
+                    k += 2
+                }
+                if !sh.set_assoc(a.name, m) { return false }
+                continue
+            }
+            let all = if a.append { sh.get_array(a.name) } else { [] }
+            for x in items { all.push(x.clone()) }
+            if !sh.set_array(a.name, all) { return false }
+            continue
+        }
+        let v = expand_one(mut sh, a.value)
+        if sh.errflag { return false }
+        if sh.opt("xtrace") { fd_write(2, "${xtrace_prefix(mut sh)}${a.name}=${shell_quote(v)}\n") }
+        if a.index != "" {
+            if !assign_index(mut sh, a.name, a.index, v, a.append) { return false }
+            continue
+        }
+        if a.append {
+            match sh.get_value(a.name) {
+                .Some(.Array(arr)) => {
+                    let all = arr
+                    all.push(v)
+                    if !sh.set_array(a.name, all) { return false }
+                }
+                _ => {
+                    let is_int = sh.find_var(a.name) is .Some(x) && x.integer
+                    let nv = if is_int {
+                        let cur = arith_eval(mut sh, sh.get(a.name))
+                        let add = arith_eval(mut sh, v)
+                        "${cur + add}"
+                    } else {
+                        let t = sh.get(a.name)
+                        t.push(v)
+                        t
+                    }
+                    if !sh.set(a.name, nv) { return false }
+                }
+            }
+            continue
+        }
+        if !sh.set(a.name, v) { return false }
+    }
+    true
+}
+
+/// name[index]=value for arrays and associative arrays.
+priv fn assign_index(mut sh: Shell, name: str, index: str, v: str, append: bool) -> bool needs { Sys } {
+    if sh.get_value(name) is .Some(.Assoc(m)) {
+        let key = expand_one(mut sh, index)
+        let nv = if append { (m.get_cloned_str(key) ?? "").concat(v) } else { v.clone() }
+        m.insert(key, nv)
+        return sh.set_assoc(name, m)
+    }
+    let arr = sh.get_array(name)
+    let idx_text = expand_arith_text(mut sh, index)
+    let comma = idx_text.find(",") ?? 0
+    if comma > 0 {
+        let a = arith_eval(mut sh, sub(idx_text, 0, comma))
+        let b = arith_eval(mut sh, sub(idx_text, comma + 1, idx_text.len()))
+        let n = arr.len().to_i64()
+        let s = if a < 0 { n + a } else { a - 1 }
+        let e = if b < 0 { n + b } else { b - 1 }
+        let out: Vec<str> = []
+        let k: i64 = 0
+        while k < std.num.max(s, 0) && k < n {
+            out.push(arr[k.to_u64()].clone())
+            k += 1
+        }
+        while out.len().to_i64() < s { out.push("") }
+        out.push(v.clone())
+        let k2 = e + 1
+        while k2 < n {
+            out.push(arr[k2.to_u64()].clone())
+            k2 += 1
+        }
+        return sh.set_array(name, out)
+    }
+    let i = arith_eval(mut sh, idx_text)
+    let n = arr.len().to_i64()
+    let k = if i < 0 { n + i } else { i - 1 }
+    if k < 0 {
+        sh.error("$name: assignment to invalid subscript range")
+        return false
+    }
+    while arr.len().to_i64() <= k { arr.push("") }
+    let nv = if append { arr[k.to_u64()].concat(v) } else { v.clone() }
+    arr[k.to_u64()] = nv
+    sh.set_array(name, arr)
+}
+
+/// Snapshot of variables changed by a temporary assignment.
+priv struct TempVar {
+    name: str
+    old: Option<Var>
+}
+
+/// Apply assignments for the duration of one builtin or function call.
+priv fn temp_assigns(mut sh: Shell, assigns: Vec<Assign>) -> Option<Vec<TempVar>> needs { Sys } {
+    let saved: Vec<TempVar> = []
+    for a in assigns {
+        saved.push(TempVar { name: a.name.clone(), old: sh.find_var(a.name) })
+    }
+    if !do_assigns(mut sh, assigns) {
+        restore_temp(mut sh, saved)
+        return .None
+    }
+    for a in assigns { sh.set_export(a.name, true) }
+    .Some(saved)
+}
+
+priv fn restore_temp(mut sh: Shell, saved: Vec<TempVar>) needs { Sys } {
+    for t in saved {
+        match t.old {
+            .Some(v) => sh.store_var(t.name, v.clone()),
+            .None => { let _ = sh.unset(t.name) }
+        }
+    }
+}
+
+/// Locate `name` on $PATH.
+pub fn find_in_path(sh: Shell, name: str) -> Option<str> needs { Sys } {
+    if name.contains("/") {
+        if exists(name) { return .Some(name.clone()) }
+        return .None
+    }
+    if sh.cmd_hash.get_cloned_str(name) is .Some(p) {
+        if is_executable_file(p) { return .Some(p) }
+    }
+    let path = sh.get("PATH")
+    for dir in path.split(":") {
+        let d = if dir == "" { "." } else { dir.clone() }
+        let cand = join_path_str(d, name)
+        if is_executable_file(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+pub fn join_path_str(dir: str, name: str) -> str {
+    if dir.ends_with("/") { dir.concat(name) } else { dir.concat("/").concat(name) }
+}
+
+/// NUL-terminated blob of strings for the C side.
+priv fn blob(items: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for s in items {
+        b.push_str(s)
+        b.push_byte(0)
+    }
+    b
+}
+
+/// exec() in this process; prints the error and exits when it fails.
+priv fn exec_external(mut sh: Shell, path: str, argv: Vec<str>, env: Vec<str>) needs { Sys } {
+    let r = Sys.exec(path, blob(argv), blob(env))
+    let err = 0 - r
+    let name = argv[0].clone()
+    if err == EACCES || (err == ENOEXEC) {
+        sh.error("permission denied: $name")
+        Sys.exit(126)
+    }
+    if err == ENOENT {
+        if name.contains("/") { sh.error("no such file or directory: $name") } else { sh.error("command not found: $name") }
+        Sys.exit(127)
+    }
+    sh.error("${strerror(err)}: $name")
+    Sys.exit(126)
+}
+
+/// The environment for an external command, with temporary assignments.
+priv fn command_env(mut sh: Shell, assigns: Vec<Assign>) -> Vec<str> needs { Sys } {
+    let env = sh.env_list()
+    for a in assigns {
+        let v = if a.array { std.text.join(expand_array_elems(mut sh, a.elems), " ") } else { expand_one(mut sh, a.value) }
+        let prefix = a.name.concat("=")
+        env.retain { e => !e.starts_with(prefix) }
+        env.push(prefix.concat(v))
+    }
+    env
+}
+
+priv fn close_pending(mut sh: Shell) needs { Sys } {
+    for fd in sh.close_after { let _ = Sys.close(fd) }
+    sh.close_after = []
+    for p in sh.unlink_after { let _ = Sys.unlink(p) }
+    sh.unlink_after = []
+}
+
+pub fn exec_simple(mut sh: Shell, assigns: Vec<Assign>, words: Vec<str>, redirs: Vec<Redir>, line: u64) -> i32 needs { Sys } {
+    sh.lineno = line
+    let raw = words.clone()
+    let noglob = false
+    let force_builtin = false
+    let force_command = false
+    let do_exec = false
+    while raw.len() > 0 {
+        let w = raw[0].clone()
+        if w == "noglob" { noglob = true }
+        else if w == "nocorrect" || w == "-" {}
+        else if w == "builtin" { force_builtin = true }
+        else if w == "command" && !(raw.len() > 1 && raw[1].starts_with("-")) { force_command = true }
+        else if w == "exec" { do_exec = true }
+        else { break }
+        let _ = try raw.remove(0)
+        if force_builtin { break }
+    }
+    sh.subst_status = 0
+    let argv = if raw.len() > 0 && is_decl_builtin(raw[0]) && !force_command { expand_decl_words(mut sh, raw, !noglob) } else { expand_words(mut sh, raw, !noglob) }
+    if sh.errflag {
+        close_pending(mut sh)
+        return 1
+    }
+    if argv.len() == 0 {
+        if force_builtin || force_command || do_exec {
+            if redirs.len() > 0 && do_exec {
+                // exec with only redirections changes the shell's own fds
+                let saved = apply_redirs(mut sh, redirs, false)
+                return if saved.is_some() { 0 } else { 1 }
+            }
+            return 0
+        }
+        let ok = do_assigns(mut sh, assigns)
+        if !ok { sh.errflag = true }
+        if redirs.len() > 0 {
+            let saved = apply_redirs(mut sh, redirs, true)
+            if saved is .Some(s) { restore_redirs(s) } else { return 1 }
+        }
+        close_pending(mut sh)
+        return if !ok { 1 } else { sh.subst_status }
+    }
+    if sh.opt("xtrace") {
+        let parts: Vec<str> = []
+        for a in assigns { parts.push("${a.name}=${expand_one(mut sh, a.value)}") }
+        for a in argv { parts.push(shell_quote_xtrace(a)) }
+        fd_write(2, "${xtrace_prefix(mut sh)}${std.text.join(parts, " ")}\n")
+    }
+    if !sh.opt("exec") { return 0 }
+    sh.last_arg = argv[argv.len() - 1].clone()
+    let name = argv[0].clone()
+    if !force_builtin && !force_command && sh.funcs.contains_str(name) {
+        let tv = temp_assigns(mut sh, assigns)
+        if tv is .Some(saved_vars) {
+            let s = call_with_redirs(mut sh, redirs, name, argv, false)
+            restore_temp(mut sh, saved_vars)
+            close_pending(mut sh)
+            if do_exec { sh.child_exit(s) }
+            return s
+        }
+        return 1
+    }
+    if force_builtin && !is_builtin(name) {
+        sh.error("no such builtin: $name")
+        return 1
+    }
+    if is_builtin(name) && !(force_command && !is_builtin(name)) {
+        let tv = temp_assigns(mut sh, assigns)
+        if tv is .Some(saved_vars) {
+            let s = call_with_redirs(mut sh, redirs, name, argv, true)
+            restore_temp(mut sh, saved_vars)
+            close_pending(mut sh)
+            if do_exec && !sh.exiting { sh.child_exit(s) }
+            return s
+        }
+        return 1
+    }
+    // AUTO_CD: a lone directory name changes into it
+    if argv.len() == 1 && sh.opt("autocd") && is_dir(name) && find_in_path(sh, name).is_none() {
+        return run_builtin(mut sh, "cd", ["cd", name])
+    }
+    let path = if find_in_path(sh, name) is .Some(p) { p } else {
+        if name.contains("/") {
+            sh.error("no such file or directory: $name")
+        } else {
+            if sh.funcs.contains_str("command_not_found_handler") {
+                let full: Vec<str> = ["command_not_found_handler"]
+                for a in argv { full.push(a.clone()) }
+                let s = call_function(mut sh, "command_not_found_handler", full)
+                if s != 127 { return s }
+            }
+            sh.error("command not found: $name")
+        }
+        close_pending(mut sh)
+        if do_exec { sh.child_exit(127) }
+        return 127
+    }
+    if !name.contains("/") { sh.cmd_hash.insert(name.clone(), path.clone()) }
+    let env = command_env(mut sh, assigns)
+    if do_exec {
+        let saved = apply_redirs(mut sh, redirs, false)
+        if saved.is_none() { Sys.exit(1) }
+        exec_external(mut sh, path, argv, env)
+        return 127
+    }
+    let jc = sh.job_control
+    let pid = Sys.fork()
+    if pid < 0 {
+        sh.error("fork failed: ${strerror(0 - pid)}")
+        return 1
+    }
+    if pid == 0 {
+        sh.become_child()
+        if jc {
+            let _ = Sys.setpgid(0, 0)
+            let _ = Sys.tcsetpgrp(sh.tty_fd, Sys.getpid())
+        }
+        let saved = apply_redirs(mut sh, redirs, false)
+        if saved.is_none() { Sys.exit(1) }
+        exec_external(mut sh, path, argv, env)
+    }
+    if jc { let _ = Sys.setpgid(pid, pid) }
+    close_pending(mut sh)
+    let job = Job {
+        id: 0, pgid: if jc { pid } else { 0 }, pids: [pid], alive: [true], statuses: [0],
+        text: std.text.join(argv, " "), state: JobState.Running, status: 0, notified: false, disowned: false,
+    }
+    sh.wait_fg(job)
+}
+
+/// Arguments of typeset/local/export/...: NAME=value words are expanded
+/// as assignments (no splitting or globbing), NAME=(...) as arrays (passed
+/// through sh.decl_arrays).
+priv fn expand_decl_words(mut sh: Shell, raw: Vec<str>, glob: bool) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    for w in raw {
+        let eq = assign_eq(w)
+        if eq == 0 || out.len() == 0 {
+            for x in expand_words(mut sh, [w.clone()], glob) { out.push(x.clone()) }
+            continue
+        }
+        let name = sub(w, 0, eq)
+        let rest = sub(w, eq + 1, w.len())
+        if rest.starts_with("(") && rest.ends_with(")") {
+            let inner = sub(rest, 1, rest.len() - 1)
+            let elems = split_array_words(inner) catch {
+                ParseError { msg, .. } => {
+                    sh.error(msg)
+                    sh.errflag = true
+                    return out
+                }
+            }
+            let items = expand_array_elems(mut sh, elems)
+            sh.decl_arrays.insert(name.clone(), items)
+            out.push(name.concat("=\u{1}"))
+            continue
+        }
+        out.push(name.concat("=").concat(expand_one(mut sh, rest)))
+    }
+    out
+}
+
+priv fn shell_quote_xtrace(s: str) -> str {
+    let plain = s.len() > 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\'' || c == '"' || c == '$' || c == '*' || c == '?' || c == '\\' || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')' { plain = false }
+    }
+    if plain { s.clone() } else { single_quote_always_x(s) }
+}
+
+priv fn single_quote_always_x(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+// ---------- redirections ----------
+
+/// A descriptor saved around a redirection: (fd, saved copy or -1).
+pub struct SavedFd {
+    pub fd: i32
+    pub saved: i32
+}
+
+/// A descriptor holding `text`, for here-documents and here-strings.
+priv fn heredoc_fd(mut sh: Shell, text: str) -> i32 needs { Sys } {
+    let buf = std.Vec.zeroed_u8(4096)
+    let wfd = Sys.mkstemp(mut buf)
+    if wfd < 0 { return wfd }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    let path = bytes_to_str(buf.view_of()[0..n])
+    let _ = Sys.write(wfd, text)
+    let rfd = Sys.open(path, OPEN_READ, 0)
+    let _ = Sys.unlink(path)
+    let _ = Sys.close(wfd)
+    rfd
+}
+
+priv fn save(mut out: Vec<SavedFd>, fd: i32, do_save: bool) needs { Sys } {
+    if !do_save { return }
+    for s in out {
+        if s.fd == fd { return }
+    }
+    let s = Sys.save_fd(fd)
+    out.push(SavedFd { fd, saved: if s >= 0 { s } else { -1 } })
+}
+
+/// Apply redirections.  With `do_save`, the previous descriptors are kept
+/// for `restore_redirs`.  `.None` (after reporting) on failure.
+pub fn apply_redirs(mut sh: Shell, redirs: Vec<Redir>, do_save: bool) -> Option<Vec<SavedFd>> needs { Sys } {
+    let saved: Vec<SavedFd> = []
+    for r in redirs {
+        let input = r.op == RedirOp.In || r.op == RedirOp.ReadWrite || r.op == RedirOp.DupIn || r.op == RedirOp.HereDoc || r.op == RedirOp.HereStr
+        let fd = if r.fd >= 0 { r.fd } else if input { 0 } else { 1 }
+        let newfd: i32 = -1
+        let target = ""
+        let dup_only = false
+        let both = r.op == RedirOp.OutErr || r.op == RedirOp.AppendErr
+        if r.op == RedirOp.HereDoc {
+            let text = if r.expand { expand_heredoc(mut sh, r.body) } else { r.body.clone() }
+            newfd = heredoc_fd(mut sh, text)
+        } else if r.op == RedirOp.HereStr {
+            let text = expand_one(mut sh, r.target)
+            text.push("\n")
+            newfd = heredoc_fd(mut sh, text)
+        } else {
+            target = expand_redir_target(mut sh, r.target)
+            if sh.errflag {
+                restore_redirs(saved)
+                return .None
+            }
+            if r.op == RedirOp.DupIn || r.op == RedirOp.DupOut {
+                if target == "-" {
+                    save(mut saved, fd, do_save)
+                    let _ = Sys.close(fd)
+                    continue
+                }
+                let num = parse_u64_opt(target)
+                if num is .Some(n) {
+                    newfd = n.to_i32()
+                    dup_only = true
+                    if Sys.fd_valid(newfd) == 0 {
+                        sh.error("$target: bad file descriptor")
+                        restore_redirs(saved)
+                        return .None
+                    }
+                } else if r.op == RedirOp.DupOut && r.fd < 0 {
+                    // >& file is &> file
+                    newfd = Sys.open(target, OPEN_WRITE, 438)
+                    both = true
+                } else {
+                    sh.error("$target: bad file descriptor")
+                    restore_redirs(saved)
+                    return .None
+                }
+            } else {
+                let mode = match r.op {
+                    .In => OPEN_READ,
+                    .Out | .OutErr => OPEN_WRITE,
+                    .Clobber => OPEN_WRITE,
+                    .Append | .AppendClobber | .AppendErr => OPEN_APPEND,
+                    .ReadWrite => OPEN_RDWR,
+                    _ => OPEN_WRITE,
+                }
+                if (r.op == RedirOp.Out || r.op == RedirOp.OutErr) && !sh.opt("clobber") {
+                    if stat_path(target, true) is .Some(st) {
+                        if st.is_reg() {
+                            sh.error("file exists: $target")
+                            restore_redirs(saved)
+                            return .None
+                        }
+                    }
+                }
+                newfd = Sys.open(target, mode, 438)
+            }
+        }
+        if newfd < 0 {
+            sh.error("${strerror(0 - newfd)}: $target")
+            restore_redirs(saved)
+            return .None
+        }
+        save(mut saved, fd, do_save)
+        if both { save(mut saved, 2, do_save) }
+        if newfd != fd {
+            let _ = Sys.dup2(newfd, fd)
+        }
+        if both { let _ = Sys.dup2(newfd, 2) }
+        if !dup_only && newfd != fd { let _ = Sys.close(newfd) }
+    }
+    .Some(saved)
+}
+
+/// Expand a redirection target: one word, globbing allowed when it
+/// produces exactly one file.
+priv fn expand_redir_target(mut sh: Shell, w: str) -> str needs { Sys } {
+    let words = expand_words(mut sh, [w.clone()], true)
+    if words.len() == 1 { return words[0].clone() }
+    if words.len() == 0 { return "" }
+    sh.error("multiple matches for redirection: ${unquote(w)}")
+    sh.errflag = true
+    ""
+}
+
+pub fn restore_redirs(saved: Vec<SavedFd>) needs { Sys } {
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        let s = saved[i].clone()
+        if s.saved >= 0 {
+            let _ = Sys.dup2(s.saved, s.fd)
+            let _ = Sys.close(s.saved)
+        } else {
+            let _ = Sys.close(s.fd)
+        }
+    }
+}
+
+// ---------- substitutions that run commands ----------
+
+/// Run `text` in a subshell and return what it wrote to stdout.
+pub fn run_cmd_subst(mut sh: Shell, text: str) -> str needs { Sys } {
+    let t = text.trim()
+    // $(<file) reads the file directly
+    if t.starts_with("<") && !t.starts_with("<<") && !t.starts_with("<(") {
+        let w = sub(t, 1, t.len()).trim()
+        if w.len() > 0 && !w.contains(" ") {
+            let path = expand_one(mut sh, w)
+            match read_file(path) {
+                .Ok(s) => return s,
+                .Err(e) => {
+                    sh.error("${strerror(e)}: $path")
+                    return ""
+                }
+            }
+        }
+    }
+    let list = parse_all(text, sh.aliases) catch {
+        ParseError { msg, .. } => {
+            sh.error(msg)
+            sh.errflag = true
+            return ""
+        }
+    }
+    let fds: [i32; 2] = [-1, -1]
+    if Sys.pipe(mut fds) < 0 {
+        sh.error("pipe failed")
+        return ""
+    }
+    let pid = Sys.fork()
+    if pid < 0 {
+        sh.error("fork failed")
+        return ""
+    }
+    if pid == 0 {
+        sh.become_child()
+        let _ = Sys.close(fds[0])
+        let _ = Sys.dup2(fds[1], 1)
+        let _ = Sys.close(fds[1])
+        let s = exec_list(mut sh, list)
+        sh.child_exit(if sh.exiting { sh.exit_code } else { s })
+    }
+    let _ = Sys.close(fds[1])
+    let out = read_all_fd(fds[0])
+    let _ = Sys.close(fds[0])
+    let w = wait_pid(pid, 0)
+    let code = if w.kind == WaitKind.Signaled { 128 + w.code } else { w.code }
+    sh.subst_status = code
+    sh.status = code
+    bytes_to_str(out.view_of())
+}
+
+/// <(cmd) and >(cmd): a pipe to a background command, named /dev/fd/N.
+pub fn proc_subst(mut sh: Shell, text: str, output: bool) -> str needs { Sys } {
+    let list = parse_all(text, sh.aliases) catch {
+        ParseError { msg, .. } => {
+            sh.error(msg)
+            sh.errflag = true
+            return ""
+        }
+    }
+    let fds: [i32; 2] = [-1, -1]
+    if Sys.pipe(mut fds) < 0 { return "" }
+    let pid = Sys.fork()
+    if pid == 0 {
+        sh.become_child()
+        if output {
+            let _ = Sys.dup2(fds[0], 0)
+        } else {
+            let _ = Sys.dup2(fds[1], 1)
+        }
+        let _ = Sys.close(fds[0])
+        let _ = Sys.close(fds[1])
+        let s = exec_list(mut sh, list)
+        sh.child_exit(s)
+    }
+    let keep = if output { fds[1] } else { fds[0] }
+    let _ = Sys.close(if output { fds[0] } else { fds[1] })
+    sh.close_after.push(keep)
+    "/dev/fd/$keep"
+}
+
+/// =(cmd): the command's output in a temporary file.
+pub fn temp_subst(mut sh: Shell, text: str) -> str needs { Sys } {
+    let out = run_cmd_subst(mut sh, text)
+    let buf = std.Vec.zeroed_u8(4096)
+    let fd = Sys.mkstemp(mut buf)
+    if fd < 0 { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    let path = bytes_to_str(buf.view_of()[0..n])
+    let _ = Sys.write(fd, out)
+    let _ = Sys.close(fd)
+    sh.unlink_after.push(path.clone())
+    path
+}
+
+// ---------- running text ----------
+
+/// Parse and run `text` one top-level line at a time (so aliases defined
+/// early apply later), as for scripts, `eval`, `source` and `-c`.
+pub fn run_string(mut sh: Shell, text: str, name: str) -> i32 needs { Sys } {
+    let p = Parser.new(text, sh.aliases.clone())
+    let alias_count = sh.aliases.len()
+    while true {
+        if sh.aliases.len() != alias_count {
+            p.aliases = sh.aliases.clone()
+            alias_count = sh.aliases.len()
+        }
+        let next = try p.next_line()
+        match next {
+            .Ok(.Some(list)) => {
+                let _ = exec_list(mut sh, list)
+                if sh.should_stop() { break }
+            }
+            .Ok(.None) => break,
+            .Err(e) => {
+                let where = if name != "" && !sh.interactive { "$name:${e.line}: " } else { "bark: " }
+                fd_write(2, "$where${e.msg}\n")
+                sh.status = 1
+                sh.errflag = true
+                break
+            }
+        }
+    }
+    let _ = name
+    sh.status
+}
+
+/// Source a file: run it in the current shell.
+pub fn source_file(mut sh: Shell, path: str, args: Vec<str>) -> i32 needs { Sys } {
+    let text = match read_file(path) {
+        .Ok(t) => t,
+        .Err(e) => {
+            sh.error("${strerror(e)}: $path")
+            return 1
+        }
+    }
+    let saved_pos = if args.len() > 0 { Option<Vec<str>>.Some(std.mem.replace(mut sh.positional, args.clone())) } else { Option<Vec<str>>.None }
+    let saved_name = std.mem.replace(mut sh.script_name, path.clone())
+    let saved_line = sh.lineno
+    sh.source_depth += 1
+    let s = run_string(mut sh, text, path)
+    sh.source_depth -= 1
+    if sh.retflag {
+        sh.retflag = false
+        s = sh.status
+    }
+    sh.script_name = saved_name
+    sh.lineno = saved_line
+    if saved_pos is .Some(p) { sh.positional = p }
+    s
+}

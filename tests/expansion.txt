@@ -1,0 +1,81 @@
+x="c b a"; print -l ${(o)=x}
+x="c b a"; print -l ${(o)${=x}}
+echo ${(o)${=:-c b a}}
+x="a b"; for w in "${=x}"; do echo "<$w>"; done
+a=(one two three); echo $#a ${#a} ${a[2]} ${a[-1]} ${a[2,3]}
+echo ${(j:,:)a} ${(s:,:)${:-x,y,z}}
+nosuch
+echo $(( 1/0 ))
+a=(x y z); a[2]=Q; echo $a; a+=(w); echo $a $#a
+local_test() { local -a arr=(1 2 3); echo ${#arr} $arr }; local_test
+typeset -i n=5; n+=3; echo $n
+f() { echo $0 $1; shift; echo $@ }; f a b c
+echo ${(%):-%n} | grep -c .
+x=hello; echo ${x:0:2} ${x:2} ${x: -2}
+x=/a/b/c.txt; echo ${x:t} ${x:h} ${x:e} ${x:r} ${x:t:r}
+echo ${(L)${:-ABC}} ${(C)${:-foo bar}}
+setopt nullglob; echo nomatch*.zzz end
+echo nomatch*.zzz end
+s=abcabc; echo ${s//b/X} ${s/#a/S} ${s/%c/E}
+echo $((10 % 3)) $((2**10)) $((~0)) $((1<<4)) $(( 5 > 3 ? 1 : 0 ))
+[ -n "x" ] && echo t1; test 3 -gt 2 && echo t2; [[ 10 -lt 9 ]] || echo t3
+[[ foobar =~ o+b ]] && echo re $MATCH
+x=3; (( x += 2, x *= 2 )); echo $x
+i=0; until (( i >= 2 )); do echo u$i; (( i++ )); done
+repeat 3 echo r
+for ((i=0;i<3;i++)) echo c$i
+for x y in 1 2 3 4; do echo $x-$y; done
+echo $'tab\there' | od -c | head -1
+print -r -- 'a\nb'
+echo 'a\nb'
+printf '%3d|%-3d|%+d\n' 5 5 5
+printf '%s-%s\n' a b c d
+printf '%.3s|%c|%%\n' abcdef xyz
+printf '%e %g %G\n' 1234.5 0.0001 1e20
+echo "${(q)${:-a b}}" "${(qq)${:-it's}}"
+v=(b a c); echo ${(O)v} ${(u)${:-a a b}}
+() { echo anon $1 } arg
+true; echo $? ; false; echo $?; ! true; echo $?
+echo $(exit 3); echo $?
+x=$(false); echo $?
+cd /tmp; echo $PWD; cd -; cd /usr; cd ..; pwd
+echo ~ | grep -c /
+echo ${HOME:+set} ${NOPE:+set}x
+unset x; echo ${x-unset} ${x:=assigned} $x
+(exit 4) ; echo $?
+echo a | read v; echo $v
+echo one two | { read a b; echo $b $a }
+f() { return 7 }; f; echo $?
+g() { echo $FUNCNAME; echo ${funcstack[1]} }; g
+set -- p q r; echo $# $2 $@; shift 2; echo $1
+set -e; false; echo notreached
+echo before; exit 5; echo after
+print -n abc; echo
+emptyarr=(); echo ${#emptyarr} x${emptyarr}y
+a=(1 2 3); echo ${a[@]/2/X} ${a/#/p}
+echo ${#${:-hello}}
+x=5; echo $[x+1]
+echo {a..e} {e..a} {1..10..3}
+echo {x,y}{1,2}
+echo pre{}post a{b}c
+echo "$((1+2))" '$((1+2))'
+print -l ${(f)"$(printf 'l1\nl2')"}
+echo $(( 3.5 * 2 )) $(( 10 / 4.0 ))
+echo $((16#ff)) $(( [#16] 255 ))
+let 'z = 4 * 5'; echo $z
+trap 'echo trapped' EXIT; echo body
+fn() { trap 'echo inner' EXIT; echo fbody }; fn; echo after
+echo $SHLVL | grep -c '[0-9]'
+case abc in a?c) echo q;; esac; case x in [xyz]) echo br;; esac
+case 5 in <1-9>) echo range;; esac
+setopt extendedglob; [[ abc == ^x* ]] && echo neg
+[[ ABC == (#i)abc ]] && echo icase
+whence echo; whence -v ls | head -1 | sed 's/is .*/is X/'
+type cd
+alias foo='echo bar'; alias foo
+echo ${(k)parameters[HOME]} | head -c 0; echo ok
+x=(a b c); echo ${x[(i)b]} ${x[(r)c]} ${x[(I)z]}
+typeset -A h=(a 1 b 2); echo ${(kv)h} ${#h}
+echo $(( RANDOM >= 0 ))
+echo ${(%)${:-%%}}
+x=abc; echo ${(l:6::-:)x} ${(r:6::*:)x}

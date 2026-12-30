@@ -1,0 +1,110 @@
+mkdir -p gt/sub && touch gt/a.txt gt/b.txt gt/c.log gt/.hid && echo gt/*.txt && echo gt/* && echo gt/**/ && rm -r gt
+mkdir -p gq/d && touch gq/f1 gq/f2 && echo gq/*(/) gq/*(.) gq/*(N.om[1]) | wc -w; rm -r gq
+setopt extendedglob; mkdir -p ge && touch ge/x1 ge/x2 ge/y1 && echo ge/^x* ge/x*~*2 ge/(x|y)1; rm -r ge
+mkdir -p gn && touch gn/f10 gn/f9 gn/f1 && echo gn/f<1-9> && setopt numericglobsort && echo gn/*; rm -r gn
+echo hi > o1.txt; echo there >> o1.txt; cat o1.txt; wc -l < o1.txt; rm o1.txt
+setopt noclobber; echo a > nc.txt; echo b > nc.txt; echo c >| nc.txt; cat nc.txt; rm nc.txt
+{ echo out; echo err >&2 } 2>/dev/null
+{ echo out; echo err >&2 } &> both.txt; sort both.txt; rm both.txt
+ls /nonexistent 2>&1 | wc -l
+cat <<-EOT\n\tindented\n\tEOT
+cat <<'EOT'\n$HOME not expanded\nEOT
+x=1; cat <<EOT\nval=$x $(echo sub)\nEOT
+read a <<< "line"; echo $a
+while read -r line; do echo "got $line"; done <<< $'l1\nl2'
+cat < <(echo procsub)
+diff <(echo a) <(echo a) && echo same
+f() { echo "args: $*" }; f "a b" c; f
+fact() { if (( $1 <= 1 )); then echo 1; else echo $(( $1 * $(fact $(( $1 - 1 ))) )); fi }; fact 6
+counter=0; inc() { (( counter++ )) }; inc; inc; echo $counter
+outer() { local x=outer; inner }; inner() { echo $x }; outer
+x=global; f() { local x=local; echo $x }; f; echo $x
+f() { typeset -g gv=set }; f; echo $gv
+OPTIND=1; while getopts "ab:c" o -a -b val -c rest; do echo "$o ${OPTARG:-}"; done
+set -- -x -y foo; while getopts xy opt; do echo opt=$opt; done; shift $((OPTIND-1)); echo rest=$1
+echo $(( $(echo 3) + 4 ))
+echo `echo backtick` "`echo in dq`"
+echo "a\$b" 'c\$d' e\$f
+echo "nested \"quotes\" here"
+echo a\ b\ c
+echo 'it'"'"'s'
+print -- -n
+echo -e 'x\ty' -n
+echo -- -e
+print -r 'a\tb'
+print 'a\tb'
+printf '%s|' a "b c" d; echo
+printf '%d\n' "'A"
+printf '%5.2f%%\n' 42.123
+printf -v out '%03d' 7; echo $out
+true | false | true; echo $? ${pipestatus[@]}
+false | true; echo $?
+setopt pipefail; false | true; echo $?
+x=$(echo multi; echo line); echo "$x"
+arr=($(echo a b c)); echo ${#arr}
+arr=("$(echo a b c)"); echo ${#arr}
+IFS=:; x="a:b:c"; arr=(${=x}); echo ${#arr}
+v="  lead trail  "; echo "[${v## }]" "[${v%% }]"
+s=foo.tar.gz; echo ${s%.*} ${s%%.*} ${s#*.} ${s##*.}
+p=/usr/local/bin; echo ${p//\//|}
+echo ${${:-hello}[2,4]}
+x=10; echo $(( x > 5 && x < 20 )) $(( !0 )) $(( x == 10 ? 100 : 200 ))
+echo $(( 2 ** 0.5 )) | cut -c1-5
+echo $(( 7 % -3 )) $(( -7 / 2 ))
+(( 5 > 3 )) && echo gt
+(( 0 )) || echo zero-false
+x=5; (( x-- )); echo $x; (( --x )); echo $x
+integer i=0; for c in a b c; do (( i += 1 )); done; echo $i
+typeset -u up=hello; echo $up; typeset -l lo=WORLD; echo $lo
+readonly ro=1; ro=2; echo $ro
+export EXP=val; env | grep '^EXP='
+EV=temp env | grep '^EV='; echo ${EV:-unset}
+unset PATH_TEST; PATH_TEST=x command -v ls | grep -c ls
+command echo cmd; builtin echo bi
+type -w echo cd ls | sed 's/ls: .*/ls: X/'
+which -a nonexist; echo $?
+hash -r; echo ok
+cd /; cd tmp; pwd; cd ..; pwd
+pushd /tmp >/dev/null; pushd /usr >/dev/null; dirs; popd >/dev/null; dirs
+cd /tmp; cd /usr; cd -; echo $OLDPWD
+echo ${PWD:t} ; cd / ; echo $PWD
+umask 022; umask; umask 077; umask
+kill -l 2 9 15
+kill -0 $$ && echo alive
+sleep 0.1 & wait $!; echo waited $?
+(sleep 0.1; exit 3) & wait $!; echo $?
+jobs; echo nojobs
+eval 'a=1; b=2'; echo $a$b
+eval "echo \$((1+1))"
+source /dev/null; echo sourced $?
+echo 'echo from file $1' > sf.sh; source sf.sh arg; . ./sf.sh dot; rm sf.sh
+exec 4>fd4.txt; echo four >&4; exec 4>&-; cat fd4.txt; rm fd4.txt
+noglob echo *
+setopt noglob; echo *; unsetopt noglob
+set -f; echo *; set +f
+echo ${options[noglob]} | head -c 0; echo opt
+emulate -L zsh; echo emu
+trap 'echo caught' USR1; kill -USR1 $$; echo after
+trap 'echo err trapped' ZERR; false; trap - ZERR
+setopt errreturn; f() { false; echo notprinted }; f; echo $?
+f() { setopt localoptions; setopt noglob }; f; echo *.nonexist(N) done
+autoload -U compinit; echo auto
+repeat 2 { echo rb }
+foreach x (1 2) { echo fe$x }
+if true; then; echo emptythen; fi
+for i in {1..3}; { echo br$i }
+while false; do :; done; echo $?
+select x in a b; do echo $x; break; done <<< 1
+case "a b" in "a b") echo spaced;; esac
+case x in a|b) echo no;; x|y) echo yes;; esac
+case abc in (a*) echo first;& (zzz) echo fall;; (*) echo no;; esac
+x=(); [[ -z $x ]] && echo empty
+[[ -f /etc/passwd && -r /etc/passwd ]] && echo readable
+[[ /etc -nt /nonexistent ]] && echo newer
+[[ a < b ]] && echo less
+[[ -n $undefinedvar ]] || echo unset-empty
+[[ "abc" = abc ]] && echo eq
+[[ ! -e /nope ]] && echo notexist
+test -z "" && echo z; test "a" != "b" && echo ne; [ 2 -le 2 ] && echo le
+[ -d /tmp -a -w /tmp ] && echo anda
+[ \( 1 -eq 1 \) -o 1 -eq 2 ] && echo paren

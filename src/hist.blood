@@ -1,0 +1,421 @@
+// hist.blood — command history, after zsh's Src/hist.c.
+//
+// Lines are kept in Shell.history; entry k has event number hist_base + k.
+// HISTFILE is read at startup and written at exit, in zsh's plain or
+// EXTENDED_HISTORY (": start:elapsed;command") format.  Bang history
+// expansion (!!, !n, !-n, !str, !?str?, !$, !^, !*, ^old^new, :s/:h/:t/...)
+// runs on interactive input before parsing.
+namespace bark
+
+priv fn hist_size(sh: Shell, name: str, dflt: u64) -> u64 needs { Sys } {
+    parse_u64_opt(sh.get(name)) ?? dflt
+}
+
+/// Add a line to the history, honouring HIST_IGNORE_SPACE,
+/// HIST_IGNORE_DUPS / HIST_IGNORE_ALL_DUPS and HISTSIZE.
+pub fn Shell.add_history(mut sh: Shell, line: str) needs { Sys } {
+    let l = line.clone()
+    while l.ends_with("\n") { l = sub(l, 0, l.len() - 1) }
+    if l.trim() == "" { return }
+    if sh.opt("histignorespace") && l.starts_with(" ") { return }
+    let n = sh.history.len()
+    if (sh.opt("histignoredups") || sh.opt("histignorealldups")) && n > 0 && sh.history[n - 1] == l { return }
+    if sh.opt("histignorealldups") {
+        let k: u64 = 0
+        while k < sh.history.len() {
+            if sh.history[k] == l {
+                let _ = try sh.history.remove(k)
+                sh.hist_base += 1
+            } else {
+                k += 1
+            }
+        }
+    }
+    sh.history.push(l.clone())
+    let max = hist_size(sh, "HISTSIZE", 1000)
+    while sh.history.len() > max && sh.history.len() > 0 {
+        let _ = try sh.history.remove(0)
+        sh.hist_base += 1
+    }
+    if sh.opt("incappendhistory") || sh.opt("sharehistory") {
+        append_history_line(sh, l)
+    }
+}
+
+priv fn hist_file(sh: Shell) -> str needs { Sys } {
+    sh.get("HISTFILE")
+}
+
+/// One history line in file format; continuation lines end in a backslash.
+priv fn file_entry(sh: Shell, l: str) -> str needs { Sys } {
+    let body = l.replace("\n", "\\\n")
+    if sh.opt("extendedhistory") { ": ${Sys.time()}:0;$body\n" } else { "$body\n" }
+}
+
+priv fn append_history_line(sh: Shell, l: str) needs { Sys } {
+    let f = hist_file(sh)
+    if f == "" { return }
+    let fd = Sys.open(f, OPEN_APPEND, 384)
+    if fd < 0 { return }
+    let _ = Sys.write(fd, file_entry(sh, l))
+    let _ = Sys.close(fd)
+}
+
+/// Read $HISTFILE into the history.
+pub fn load_history(mut sh: Shell) needs { Sys } {
+    let f = hist_file(sh)
+    if f == "" { return }
+    let text = if read_file(f) is .Ok(t) { t } else { return }
+    let entries: Vec<str> = []
+    let cur = ""
+    let cont = false
+    for raw in text.split("\n") {
+        let line = raw.clone()
+        if !cont && line.starts_with(": ") {
+            // extended format: ": start:elapsed;command"
+            let semi = line.find(";") ?? std.u64.MAX
+            if semi != std.u64.MAX { line = sub(line, semi + 1, line.len()) }
+        }
+        if line.ends_with("\\") {
+            cur.push(sub(line, 0, line.len() - 1))
+            cur.push("\n")
+            cont = true
+            continue
+        }
+        cur.push(line)
+        if cur != "" { entries.push(cur.clone()) }
+        cur = ""
+        cont = false
+    }
+    let max = hist_size(sh, "HISTSIZE", 1000)
+    let start: u64 = if entries.len() > max { entries.len() - max } else { 0 }
+    for k in start..entries.len() { sh.history.push(entries[k].clone()) }
+}
+
+/// Write the history to $HISTFILE (the last SAVEHIST entries).
+pub fn save_history(sh: Shell) needs { Sys } {
+    let f = hist_file(sh)
+    if f == "" { return }
+    if sh.opt("incappendhistory") || sh.opt("sharehistory") { return }
+    let keep = hist_size(sh, "SAVEHIST", 0)
+    if keep == 0 { return }
+    let n = sh.history.len()
+    let start: u64 = if n > keep { n - keep } else { 0 }
+    let out = ""
+    if sh.opt("appendhistory") {
+        // merge with what other shells wrote, trimming to SAVEHIST
+        let existing: Vec<str> = []
+        if read_file(f) is .Ok(t) {
+            for l in t.split("\n") {
+                if l != "" { existing.push(l.clone()) }
+            }
+        }
+        let mine: Vec<str> = []
+        for k in start..n {
+            for l in file_entry(sh, sh.history[k]).split("\n") {
+                if l != "" { mine.push(l.clone()) }
+            }
+        }
+        // drop entries we loaded at startup that are already in the file
+        let all = existing.clone()
+        for m in mine {
+            if !existing.contains(m) || !sh.opt("histsavenodups") { all.push(m.clone()) }
+        }
+        let from: u64 = if all.len() > keep { all.len() - keep } else { 0 }
+        for k in from..all.len() {
+            out.push(all[k].clone())
+            out.push("\n")
+        }
+    } else {
+        for k in start..n { out.push(file_entry(sh, sh.history[k])) }
+    }
+    let fd = Sys.open(f, OPEN_WRITE, 384)
+    if fd < 0 { return }
+    let _ = Sys.write(fd, out)
+    let _ = Sys.close(fd)
+}
+
+// ---------- bang expansion ----------
+
+@derive(Eq)
+pub struct HistError {
+    pub msg: str
+}
+
+/// Split a history line into words (quotes kept together).
+pub fn hist_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && is_blank(line.byte(i)) { i += 1 }
+        if i >= line.len() { break }
+        let c = line.byte(i)
+        if c == ';' || c == '&' || c == '|' || c == '<' || c == '>' {
+            let j = i + 1
+            while j < line.len() && line.byte(j) == c { j += 1 }
+            words.push(sub(line, i, j))
+            i = j
+            continue
+        }
+        let e = scan_word(line, i, true) ?? line.len()
+        if e <= i {
+            words.push(sub(line, i, i + 1))
+            i += 1
+            continue
+        }
+        words.push(sub(line, i, e))
+        i = e
+    }
+    words
+}
+
+/// Find the event for a designator; returns the line.
+priv fn find_event(sh: Shell, line: str, i: u64) -> Result<(str, u64), HistError> {
+    let n = sh.history.len()
+    if i >= line.len() { return .Err(HistError { msg: "event not found" }) }
+    let c = line.byte(i)
+    if c == '!' {
+        if n == 0 { return .Err(HistError { msg: "no previous command" }) }
+        return .Ok((sh.history[n - 1].clone(), i + 1))
+    }
+    if c == '#' {
+        return .Ok((sub(line, 0, i - 1), i + 1))
+    }
+    if std.text.is_ascii_digit(c) || c == '-' {
+        let j = i + 1
+        while j < line.len() && std.text.is_ascii_digit(line.byte(j)) { j += 1 }
+        let num = parse_i64_opt(sub(line, i, j)) ?? 0
+        let idx: i64 = if num < 0 { n.to_i64() + num } else { num - sh.hist_base.to_i64() }
+        if idx < 0 || idx >= n.to_i64() {
+            return .Err(HistError { msg: "no such event: ${sub(line, i, j)}" })
+        }
+        return .Ok((sh.history[idx.to_u64()].clone(), j))
+    }
+    if c == '?' {
+        let j = i + 1
+        while j < line.len() && line.byte(j) != '?' && line.byte(j) != '\n' { j += 1 }
+        let needle = sub(line, i + 1, j)
+        let end = if j < line.len() && line.byte(j) == '?' { j + 1 } else { j }
+        let k = n
+        while k > 0 {
+            k -= 1
+            if sh.history[k].contains(needle) { return .Ok((sh.history[k].clone(), end)) }
+        }
+        return .Err(HistError { msg: "no such event: $needle" })
+    }
+    // word designator straight after ! means the previous command
+    if c == '$' || c == '^' || c == '*' || c == ':' {
+        if n == 0 { return .Err(HistError { msg: "no previous command" }) }
+        return .Ok((sh.history[n - 1].clone(), i))
+    }
+    let j = i
+    while j < line.len() && !is_blank(line.byte(j)) && line.byte(j) != ':' && !is_meta(line.byte(j)) && line.byte(j) != '"' && line.byte(j) != '\'' { j += 1 }
+    let prefix = sub(line, i, j)
+    if prefix == "" { return .Err(HistError { msg: "event not found" }) }
+    let k = n
+    while k > 0 {
+        k -= 1
+        if sh.history[k].starts_with(prefix) { return .Ok((sh.history[k].clone(), j)) }
+    }
+    .Err(HistError { msg: "event not found: $prefix" })
+}
+
+/// Parse a word number in a designator.
+priv fn word_num(line: str, i: u64, last: u64) -> (u64, u64) {
+    if i < line.len() && line.byte(i) == '$' { return (last, i + 1) }
+    if i < line.len() && line.byte(i) == '^' { return (1, i + 1) }
+    let j = i
+    while j < line.len() && std.text.is_ascii_digit(line.byte(j)) { j += 1 }
+    (parse_u64_opt(sub(line, i, j)) ?? 0, j)
+}
+
+/// Apply the word designator and modifiers after an event.
+priv fn select_words(ev: str, line: str, i: u64) -> Result<(str, u64), HistError> {
+    let words = hist_words(ev)
+    let last: u64 = if words.len() > 0 { words.len() - 1 } else { 0 }
+    let j = i
+    let result = ev.clone()
+    let has_desig = false
+    let lo: u64 = 0
+    let hi: u64 = last
+    if j < line.len() {
+        let c = line.byte(j)
+        let after_colon = c == ':' && j + 1 < line.len() && (std.text.is_ascii_digit(line.byte(j + 1)) || line.byte(j + 1) == '$' || line.byte(j + 1) == '^' || line.byte(j + 1) == '*' || line.byte(j + 1) == '-')
+        if c == '$' || c == '^' || c == '*' || after_colon {
+            if after_colon { j += 1 }
+            has_desig = true
+            let d = line.byte(j)
+            if d == '*' {
+                lo = 1
+                hi = last
+                j += 1
+                if last == 0 {
+                    result = ""
+                    has_desig = false
+                }
+            } else if d == '-' {
+                lo = 0
+                let (h, e) = word_num(line, j + 1, last)
+                hi = if e == j + 1 { if last > 0 { last - 1 } else { 0 } } else { h }
+                j = e
+            } else {
+                let (a, e) = word_num(line, j, last)
+                lo = a
+                hi = a
+                j = e
+                if j < line.len() && line.byte(j) == '-' {
+                    let (h, e2) = word_num(line, j + 1, last)
+                    hi = if e2 == j + 1 { if last > 0 { last - 1 } else { 0 } } else { h }
+                    j = e2
+                } else if j < line.len() && line.byte(j) == '*' {
+                    hi = last
+                    j += 1
+                }
+            }
+        }
+    }
+    if has_desig {
+        if lo > last || hi > last || lo > hi {
+            if !(lo == 1 && last == 0) { return .Err(HistError { msg: "bad word specifier" }) }
+            result = ""
+        } else {
+            let sel: Vec<str> = []
+            for k in lo..hi + 1 { sel.push(words[k].clone()) }
+            result = std.text.join(sel, " ")
+        }
+    }
+    // modifiers
+    while j + 1 < line.len() && line.byte(j) == ':' {
+        let m = line.byte(j + 1)
+        if m == 'h' {
+            let k = result.rfind("/") ?? std.u64.MAX
+            if k != std.u64.MAX { result = if k == 0 { "/" } else { sub(result, 0, k) } }
+            j += 2
+        } else if m == 't' {
+            let k = result.rfind("/") ?? std.u64.MAX
+            if k != std.u64.MAX { result = sub(result, k + 1, result.len()) }
+            j += 2
+        } else if m == 'r' {
+            let k = result.rfind(".") ?? std.u64.MAX
+            let sl = result.rfind("/") ?? 0
+            if k != std.u64.MAX && (k > sl || !result.contains("/")) { result = sub(result, 0, k) }
+            j += 2
+        } else if m == 'e' {
+            let k = result.rfind(".") ?? std.u64.MAX
+            if k != std.u64.MAX { result = sub(result, k + 1, result.len()) }
+            j += 2
+        } else if m == 'u' {
+            result = std.text.upper(result)
+            j += 2
+        } else if m == 'l' {
+            result = std.text.lower(result)
+            j += 2
+        } else if m == 'q' {
+            result = single_quote(result)
+            j += 2
+        } else if m == 'p' {
+            j += 2
+        } else if m == 's' || m == 'g' || m == '&' {
+            let global = m == 'g'
+            let k = if global { j + 2 } else { j + 1 }
+            if global && (k >= line.len() || line.byte(k) != 's') { break }
+            if k >= line.len() { break }
+            if line.byte(k) == '&' {
+                j = k + 1
+                continue
+            }
+            let delim = line.byte(k + 1)
+            let a = k + 2
+            let b = a
+            while b < line.len() && line.byte(b) != delim { b += 1 }
+            let old = sub(line, a, b)
+            let c2 = std.num.min(b + 1, line.len())
+            let d = c2
+            while d < line.len() && line.byte(d) != delim && line.byte(d) != '\n' { d += 1 }
+            let new = sub(line, c2, d)
+            j = if d < line.len() && line.byte(d) == delim { d + 1 } else { d }
+            if old == "" { continue }
+            if !result.contains(old) { return .Err(HistError { msg: "substitution failed" }) }
+            if global {
+                result = result.replace(old, new)
+            } else {
+                let p = result.find(old) ?? 0
+                result = sub(result, 0, p).concat(new).concat(sub(result, p + old.len(), result.len()))
+            }
+        } else {
+            break
+        }
+    }
+    .Ok((result, j))
+}
+
+/// Expand history references in an input line.  Returns the new line and
+/// whether anything was expanded.
+pub fn bang_expand(sh: Shell, line: str) -> Result<(str, bool), HistError> {
+    if !line.contains("!") && !line.starts_with("^") { return .Ok((line.clone(), false)) }
+    let n = sh.history.len()
+    // ^old^new^ quick substitution
+    if line.starts_with("^") {
+        if n == 0 { return .Err(HistError { msg: "no previous command" }) }
+        let rest = sub(line, 1, line.len())
+        let k = rest.find("^") ?? std.u64.MAX
+        if k == std.u64.MAX { return .Err(HistError { msg: "bad substitution" }) }
+        let old = sub(rest, 0, k)
+        let tail = sub(rest, k + 1, rest.len())
+        let k2 = tail.find("^") ?? tail.len()
+        let new = sub(tail, 0, k2)
+        let after = if k2 < tail.len() { sub(tail, k2 + 1, tail.len()) } else { "" }
+        let prev = sh.history[n - 1].clone()
+        if !prev.contains(old) { return .Err(HistError { msg: "substitution failed" }) }
+        let p = prev.find(old) ?? 0
+        let r = sub(prev, 0, p).concat(new).concat(sub(prev, p + old.len(), prev.len())).concat(after)
+        return .Ok((r, true))
+    }
+    let out = ""
+    let changed = false
+    let i: u64 = 0
+    let in_squote = false
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '\'' {
+            in_squote = !in_squote
+            out.push("'")
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < line.len() && line.byte(i + 1) == '!' {
+            out.push("!")
+            i += 2
+            continue
+        }
+        if c != '!' || in_squote {
+            let w = std.num.max(1, std.text.scalar_len(c))
+            let e = std.num.min(i + w, line.len())
+            out.push(sub(line, i, e))
+            i = e
+            continue
+        }
+        // a lone ! or one before space, =, ( is literal
+        if i + 1 >= line.len() {
+            out.push("!")
+            i += 1
+            continue
+        }
+        let nx = line.byte(i + 1)
+        if is_blank(nx) || nx == '=' || nx == '(' || nx == '\n' || nx == '"' {
+            out.push("!")
+            i += 1
+            continue
+        }
+        let brace = nx == '{'
+        let start = if brace { i + 2 } else { i + 1 }
+        let (ev, j) = find_event(sh, line, start)?
+        let (text, k) = select_words(ev, line, j)?
+        let end = k
+        if brace && end < line.len() && line.byte(end) == '}' { end += 1 }
+        out.push(text)
+        changed = true
+        i = end
+    }
+    .Ok((out, changed))
+}

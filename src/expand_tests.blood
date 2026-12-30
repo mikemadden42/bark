@@ -1,0 +1,134 @@
+namespace bark
+
+// Expansion, arithmetic, pattern and prompt tests.  Those that touch the
+// shell run inside `provide { Sys }`, so they use the real C shim.
+
+priv fn run_capture(text: str) -> str needs { Sys } {
+    let sh = Shell.new()
+    let _ = sh.set("IFS", " \t\n")
+    let _ = sh.set("HOME", "/home/test")
+    let _ = sh.set("PATH", "/usr/bin:/bin")
+    sh.set_export("PATH", true)
+    run_cmd_subst(mut sh, text)
+}
+
+priv fn expand(sh_setup: str, word: str) -> Vec<str> needs { Sys } {
+    let sh = Shell.new()
+    let _ = sh.set("IFS", " \t\n")
+    let _ = sh.set("HOME", "/home/test")
+    let _ = run_string(mut sh, sh_setup, "test")
+    expand_words(mut sh, [word.clone()], true)
+}
+
+test "patterns" {
+    assert pattern_match("a*c", "abbc", false)
+    assert !pattern_match("a*c", "abbd", false)
+    assert pattern_match("[a-c]?", "bz", false)
+    assert pattern_match("[!a-c]*", "zz", false)
+    assert pattern_match("(foo|bar)baz", "barbaz", false)
+    assert pattern_match("<1-10>", "7", false)
+    assert !pattern_match("<1-10>", "11", false)
+    assert pattern_match("^x*", "abc", true)
+    assert !pattern_match("^x*", "xyz", true)
+    assert pattern_match("*.c~main.c", "util.c", true)
+    assert !pattern_match("*.c~main.c", "main.c", true)
+    assert pattern_match("(#i)ABC", "abc", true)
+    assert pattern_match("a#b", "aaab", true)
+    assert pattern_match("x##", "xx", true)
+}
+
+test "brace expansion" {
+    assert brace_expand("a{b,c}d") == ["abd", "acd"]
+    assert brace_expand("{1..3}") == ["1", "2", "3"]
+    assert brace_expand("{3..1}") == ["3", "2", "1"]
+    assert brace_expand("{01..03}") == ["01", "02", "03"]
+    assert brace_expand("{a..c}") == ["a", "b", "c"]
+    assert brace_expand("{x,y}{1,2}") == ["x1", "x2", "y1", "y2"]
+    assert brace_expand("{}") == ["{}"]
+}
+
+test "arithmetic" {
+    provide { Sys } {
+        let sh = Shell.new()
+        assert arith_eval(mut sh, "1 + 2 * 3") == 7
+        assert arith_eval(mut sh, "(1 + 2) * 3") == 9
+        assert arith_eval(mut sh, "2 ** 10") == 1024
+        assert arith_eval(mut sh, "7 / 2") == 3
+        assert arith_eval(mut sh, "-7 % 3") == -1
+        assert arith_eval(mut sh, "0x1f + 8#17 + 2#101") == 31 + 15 + 5
+        assert arith_eval(mut sh, "x = 5, x *= 2, x") == 10
+        assert sh.get("x") == "10"
+        assert arith_eval(mut sh, "x++ + ++x") == 22
+        assert arith_eval(mut sh, "1 < 2 && 2 < 3 ? 42 : 0") == 42
+        assert arith_eval(mut sh, "~0 & 0xff") == 255
+        assert arith_eval(mut sh, "1 << 4 | 1") == 17
+        assert arith_num(mut sh, "7.0 / 2").show() == "3.5"
+        assert arith_num(mut sh, "3.0 * 2").show() == "6."
+    }
+}
+
+test "word expansion" {
+    provide { Sys } {
+        assert expand("x=hello", "$$x") == ["hello"]
+        assert expand("x='a b'", "$$x") == ["a b"]
+        assert expand("x='a b'", "$${=x}") == ["a", "b"]
+        assert expand("a=(one two three)", "$$a") == ["one", "two", "three"]
+        assert expand("a=(one two three)", "\"$${a[2]}\"") == ["two"]
+        assert expand("a=(one two three)", "$${#a}") == ["3"]
+        assert expand("a=(one two three)", "$${a[-1]}") == ["three"]
+        assert expand("s=foo.tar.gz", "$${s%%.*}") == ["foo"]
+        assert expand("s=foo.tar.gz", "$${s#*.}") == ["tar.gz"]
+        assert expand("s=hello", "$${s:u}") == ["HELLO"]
+        assert expand("s=hello", "$${(U)s}") == ["HELLO"]
+        assert expand("s=hello", "$${s/l/L}") == ["heLlo"]
+        assert expand("s=hello", "$${s//l/L}") == ["heLLo"]
+        assert expand("", "$${unset:-dflt}") == ["dflt"]
+        assert expand("", "$$unset") == []
+        assert expand("", "\"$$unset\"") == [""]
+        assert expand("", "~/x") == ["/home/test/x"]
+        assert expand("", "'$$HOME'") == ["$$HOME"]
+        assert expand("", "a{1,2}b") == ["a1b", "a2b"]
+        assert expand("", "$$((6 * 7))") == ["42"]
+        assert expand("p=/a/b/c.txt", "$${p:t:r}") == ["c"]
+        assert expand("a=(c b a)", "$${(o)a}") == ["a", "b", "c"]
+        assert expand("a=(x y z)", "$${(j:,:)a}") == ["x,y,z"]
+        assert expand("", "$${(s:,:)$${:-1,2,3}}") == ["1", "2", "3"]
+        assert expand("typeset -A m; m[k]=v", "$${m[k]}") == ["v"]
+        assert expand("x=abc", "$${(l:5::-:)x}") == ["--abc"]
+    }
+}
+
+test "command substitution and builtins" {
+    provide { Sys } {
+        assert run_capture("echo hi") == "hi\n"
+        assert run_capture("printf '%05.1f|%-3s|%x' 3.14159 ab 255") == "003.1|ab |ff"
+        assert run_capture("f() { echo $$# $$1 }; f a b") == "2 a\n"
+        assert run_capture("for i in 1 2 3; do [[ $$i == 2 ]] && continue; echo -n $$i; done") == "13"
+        assert run_capture("x=0; while (( x < 5 )); do (( x++ )); done; echo $$x") == "5\n"
+        assert run_capture("case foo in (f*) echo m;; (*) echo n;; esac") == "m\n"
+        assert run_capture("echo a | read v; echo $$v") == "a\n"
+        assert run_capture("print -l b a | sort") == "a\nb\n"
+        assert run_capture("echo $$(echo inner $$(echo nested))") == "inner nested\n"
+        assert run_capture("cat <<EOF\nx=$$((1+1))\nEOF") == "x=2\n"
+        assert run_capture("false || echo or; true && echo and") == "or\nand\n"
+        assert run_capture("(exit 3); echo $$?") == "3\n"
+        assert run_capture("for k v in a 1 b 2; do echo $$k=$$v; done") == "a=1\nb=2\n"
+    }
+}
+
+test "history expansion" {
+    let sh = Shell.new()
+    sh.history = ["echo one two", "ls -l /tmp"]
+    assert bang_expand(sh, "!!") == .Ok(("ls -l /tmp", true))
+    assert bang_expand(sh, "echo !$") == .Ok(("echo /tmp", true))
+    assert bang_expand(sh, "!e") == .Ok(("echo one two", true))
+    assert bang_expand(sh, "!-2:2") == .Ok(("two", true))
+    assert bang_expand(sh, "^tmp^var") == .Ok(("ls -l /var", true))
+    assert bang_expand(sh, "echo '!!'") == .Ok(("echo '!!'", false))
+    assert bang_expand(sh, "a != b") == .Ok(("a != b", false))
+}
+
+test "prompt width" {
+    assert visible_width("\u{1b}[1mab\u{1b}[0mc") == 3
+    assert visible_width("héllo") == 5
+}

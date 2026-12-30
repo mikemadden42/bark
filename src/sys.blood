@@ -1,0 +1,309 @@
+// sys.blood — Blood wrappers over native/bark_sys.c.
+//
+// Every OS interaction in bark goes through the `Sys` service, so the rest of
+// the shell needs only `needs { Sys }`.  Wrappers turn the C conventions
+// (negative errno, caller-supplied buffers) into Blood values.
+namespace bark
+
+pub extern service Sys {
+    fn fork() -> i32 = "bark_fork"
+    fn exit(code: i32) = "bark_exit"
+    fn child_signals() = "bark_child_signals"
+    fn exec(path: [u8], argv: [u8], envp: [u8]) -> i32 = "bark_exec"
+    fn waitpid(pid: i32, mut status: i32, opts: i32) -> i32 = "bark_waitpid"
+    fn wdecode(st: i32, mut kind: i32) -> i32 = "bark_wdecode"
+    fn getpid() -> i32 = "bark_getpid"
+    fn getppid() -> i32 = "bark_getppid"
+    fn getuid() -> i32 = "bark_getuid"
+    fn geteuid() -> i32 = "bark_geteuid"
+    fn getpgrp() -> i32 = "bark_getpgrp"
+    fn setpgid(pid: i32, pg: i32) -> i32 = "bark_setpgid"
+    fn tcgetpgrp(fd: i32) -> i32 = "bark_tcgetpgrp"
+    fn tcsetpgrp(fd: i32, pg: i32) -> i32 = "bark_tcsetpgrp"
+    fn kill(pid: i32, sig: i32) -> i32 = "bark_kill"
+    fn init_signals(interactive: i32) = "bark_init_signals"
+    fn sigint_pending() -> i32 = "bark_sigint_pending"
+    fn sigwinch_pending() -> i32 = "bark_sigwinch_pending"
+    fn trap_signal(sig: i32, mode: i32) -> i32 = "bark_trap_signal"
+    fn trap_pending() -> i32 = "bark_trap_pending"
+    fn pipe(mut fds: [i32]) -> i32 = "bark_pipe"
+    fn dup(fd: i32) -> i32 = "bark_dup"
+    fn dup2(a: i32, b: i32) -> i32 = "bark_dup2"
+    fn close(fd: i32) -> i32 = "bark_close"
+    fn save_fd(fd: i32) -> i32 = "bark_save_fd"
+    fn set_cloexec(fd: i32) -> i32 = "bark_set_cloexec"
+    fn fd_valid(fd: i32) -> i32 = "bark_fd_valid"
+    fn open(path: [u8], mode: i32, perm: i32) -> i32 = "bark_open"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "bark_read"
+    fn read_intr(fd: i32, mut buf: [u8]) -> i64 = "bark_read_intr"
+    fn write(fd: i32, buf: [u8]) -> i64 = "bark_write"
+    fn isatty(fd: i32) -> i32 = "bark_isatty"
+    fn mkstemp(mut out: [u8]) -> i32 = "bark_mkstemp"
+    fn unlink(path: [u8]) -> i32 = "bark_unlink"
+    fn chdir(path: [u8]) -> i32 = "bark_chdir"
+    fn getcwd(mut buf: [u8]) -> i64 = "bark_getcwd"
+    fn stat(path: [u8], follow: i32, mut out: [i64]) -> i32 = "bark_stat"
+    fn access(path: [u8], mode: i32) -> i32 = "bark_access"
+    fn opendir(path: [u8]) -> u64 = "bark_opendir"
+    fn readdir(h: u64, mut buf: [u8]) -> i32 = "bark_readdir"
+    fn closedir(h: u64) = "bark_closedir"
+    fn umask(m: i32) -> i32 = "bark_umask"
+    fn environ(mut buf: [u8]) -> i64 = "bark_environ"
+    fn gethostname(mut buf: [u8]) -> i64 = "bark_gethostname"
+    fn user_home(name: [u8], mut out: [u8]) -> i64 = "bark_user_home"
+    fn user_name(mut out: [u8]) -> i64 = "bark_user_name"
+    fn time() -> i64 = "bark_time"
+    fn clock_ms() -> i64 = "bark_clock_ms"
+    fn strftime(fmt: [u8], t: i64, mut out: [u8]) -> i64 = "bark_strftime"
+    fn child_times(mut out: [i64]) = "bark_child_times"
+    fn random() -> i64 = "bark_random"
+    fn strerror(err: i32, mut out: [u8]) -> i64 = "bark_strerror"
+    fn raw_mode(on: i32) -> i32 = "bark_raw_mode"
+    fn term_width() -> i32 = "bark_term_width"
+    fn term_height() -> i32 = "bark_term_height"
+    fn input_ready(ms: i32) -> i32 = "bark_input_ready"
+    fn echo_mode(on: i32) -> i32 = "bark_echo_mode"
+    fn self_path(mut out: [u8]) -> i64 = "bark_self_path"
+    fn machine(mut out: [u8]) -> i64 = "bark_machine"
+    fn read_byte_timeout(fd: i32, mut out: [u8], ms: i32) -> i32 = "bark_read_byte_timeout"
+}
+
+pub const EINTR: i32 = 4
+pub const ENOENT: i32 = 2
+pub const EACCES: i32 = 13
+pub const ENOEXEC: i32 = 8
+pub const EEXIST: i32 = 17
+pub const ENOTDIR: i32 = 20
+
+pub const OPEN_READ: i32 = 0
+pub const OPEN_WRITE: i32 = 1
+pub const OPEN_APPEND: i32 = 2
+pub const OPEN_RDWR: i32 = 3
+pub const OPEN_EXCL: i32 = 4
+
+pub const S_IFMT: i64 = 61440
+pub const S_IFDIR: i64 = 16384
+pub const S_IFREG: i64 = 32768
+pub const S_IFLNK: i64 = 40960
+pub const S_IFIFO: i64 = 4096
+pub const S_IFSOCK: i64 = 49152
+pub const S_IFCHR: i64 = 8192
+pub const S_IFBLK: i64 = 24576
+
+/// What `stat` reported about a path.
+@derive(Copy)
+pub struct StatInfo {
+    pub mode: i64
+    pub size: i64
+    pub mtime: i64
+    pub uid: i64
+    pub ino: i64
+    pub dev: i64
+    pub nlink: i64
+    pub gid: i64
+}
+
+pub fn StatInfo.kind(s: StatInfo) -> i64 { s.mode & S_IFMT }
+pub fn StatInfo.is_dir(s: StatInfo) -> bool { s.kind() == S_IFDIR }
+pub fn StatInfo.is_reg(s: StatInfo) -> bool { s.kind() == S_IFREG }
+pub fn StatInfo.is_link(s: StatInfo) -> bool { s.kind() == S_IFLNK }
+
+/// `stat` (or `lstat` when `follow` is false) of `path`.
+pub fn stat_path(path: str, follow: bool) -> Option<StatInfo> needs { Sys } {
+    let out: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let r = Sys.stat(path, if follow { 1 } else { 0 }, mut out)
+    if r < 0 { return .None }
+    .Some(StatInfo { mode: out[0], size: out[1], mtime: out[2], uid: out[3], ino: out[4], dev: out[5], nlink: out[6], gid: out[7] })
+}
+
+pub fn is_dir(path: str) -> bool needs { Sys } {
+    if stat_path(path, true) is .Some(s) { s.is_dir() } else { false }
+}
+
+pub fn exists(path: str) -> bool needs { Sys } {
+    stat_path(path, false).is_some()
+}
+
+/// True when `path` is a regular file the user may execute.
+pub fn is_executable_file(path: str) -> bool needs { Sys } {
+    if stat_path(path, true) is .Some(s) {
+        s.is_reg() && Sys.access(path, 1) == 0
+    } else {
+        false
+    }
+}
+
+/// Write all of `s` to `fd`, ignoring failures (as zsh's builtins do on EPIPE).
+pub fn fd_write(fd: i32, s: str) needs { Sys } {
+    if s.len() > 0 { let _ = Sys.write(fd, s) }
+}
+
+pub fn fd_write_bytes(fd: i32, b: [u8]) needs { Sys } {
+    if b.len() > 0 { let _ = Sys.write(fd, b) }
+}
+
+/// The text for errno `err`, zsh style ("no such file or directory").
+pub fn strerror(err: i32) -> str needs { Sys } {
+    let buf = std.Vec.zeroed_u8(256)
+    let n = Sys.strerror(err, mut buf)
+    bytes_to_str(buf.view_of()[0..n.to_u64()])
+}
+
+/// Bytes to text, replacing ill-formed UTF-8.
+pub fn bytes_to_str(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn get_cwd() -> str needs { Sys } {
+    let buf = std.Vec.zeroed_u8(4096)
+    let n = Sys.getcwd(mut buf)
+    if n < 0 { return "" }
+    bytes_to_str(buf.view_of()[0..n.to_u64()])
+}
+
+pub fn hostname() -> str needs { Sys } {
+    let buf = std.Vec.zeroed_u8(256)
+    let n = Sys.gethostname(mut buf)
+    if n < 0 { return "localhost" }
+    bytes_to_str(buf.view_of()[0..n.to_u64()])
+}
+
+pub fn user_home(name: str) -> Option<str> needs { Sys } {
+    let buf = std.Vec.zeroed_u8(4096)
+    let n = Sys.user_home(name, mut buf)
+    if n < 0 { return .None }
+    .Some(bytes_to_str(buf.view_of()[0..n.to_u64()]))
+}
+
+pub fn user_name() -> str needs { Sys } {
+    let buf = std.Vec.zeroed_u8(256)
+    let n = Sys.user_name(mut buf)
+    if n < 0 { return "" }
+    bytes_to_str(buf.view_of()[0..n.to_u64()])
+}
+
+pub fn strftime(fmt: str, t: i64) -> str needs { Sys } {
+    let buf = std.Vec.zeroed_u8(512)
+    let n = Sys.strftime(fmt, t, mut buf)
+    if n <= 0 { return "" }
+    bytes_to_str(buf.view_of()[0..n.to_u64()])
+}
+
+/// Every `NAME=value` in the inherited environment.
+pub fn environ_entries() -> Vec<str> needs { Sys } {
+    let probe = std.Vec.zeroed_u8(0)
+    let size = Sys.environ(mut probe)
+    let buf = std.Vec.zeroed_u8(size.to_u64() + 1)
+    let _ = Sys.environ(mut buf)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let d = buf.view_of()
+    for i in 0..size.to_u64() {
+        if d[i] == 0 {
+            if i > start { out.push(bytes_to_str(d[start..i])) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// The names in directory `dir` (without `.` and `..`), or `.None` if it
+/// cannot be opened.
+pub fn list_dir(dir: str) -> Option<Vec<str>> needs { Sys } {
+    let h = Sys.opendir(dir)
+    if h == 0 { return .None }
+    let out: Vec<str> = []
+    let buf = std.Vec.zeroed_u8(1024)
+    while true {
+        let n = Sys.readdir(h, mut buf)
+        if n < 0 { break }
+        let name = bytes_to_str(buf.view_of()[0..n.to_u64()])
+        if name != "." && name != ".." { out.push(name) }
+    }
+    Sys.closedir(h)
+    .Some(out)
+}
+
+/// Read all of `fd` until end of file.
+pub fn read_all_fd(fd: i32) -> std.bytes.Bytes needs { Sys } {
+    let out = std.bytes.Bytes.new()
+    let buf = std.Vec.zeroed_u8(8192)
+    while true {
+        let n = Sys.read(fd, mut buf)
+        if n <= 0 { break }
+        out.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+    out
+}
+
+/// Read the whole file at `path` as text, or the errno.
+pub fn read_file(path: str) -> Result<str, i32> needs { Sys } {
+    let fd = Sys.open(path, OPEN_READ, 0)
+    if fd < 0 { return .Err(0 - fd) }
+    let b = read_all_fd(fd)
+    let _ = Sys.close(fd)
+    .Ok(bytes_to_str(b.view_of()))
+}
+
+pub fn now_ms() -> i64 needs { Sys } { Sys.clock_ms() }
+
+/// Decoded wait status.
+@derive(Copy, Eq)
+pub enum WaitKind { Exited, Signaled, Stopped, Continued }
+
+@derive(Copy)
+pub struct WaitResult {
+    pub pid: i32
+    pub kind: WaitKind
+    pub code: i32
+}
+
+/// waitpid with options bits (1 WNOHANG, 2 WUNTRACED, 4 WCONTINUED).
+/// `pid` 0 in the result means nothing changed (WNOHANG); negative is errno.
+pub fn wait_pid(pid: i32, opts: i32) -> WaitResult needs { Sys } {
+    let st: i32 = 0
+    let r = Sys.waitpid(pid, mut st, opts)
+    if r <= 0 { return WaitResult { pid: r, kind: .Exited, code: 0 } }
+    let k: i32 = 0
+    let code = Sys.wdecode(st, mut k)
+    let kind: WaitKind = if k == 0 { .Exited } else if k == 1 { .Signaled } else if k == 2 { .Stopped } else { .Continued }
+    WaitResult { pid: r, kind, code }
+}
+
+/// Parse helpers that turn either parse failure into `.None`.
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    let r: Option<i64> = try std.num.parse_i64(s)
+    r
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let r: Option<u64> = try std.num.parse_u64(s)
+    r
+}
+
+/// Path of the running bark executable ("" if unknown).
+pub fn self_exe() -> str needs { Sys } {
+    let buf = std.Vec.zeroed_u8(4096)
+    let n = Sys.self_path(mut buf)
+    if n <= 0 { return "" }
+    bytes_to_str(buf.view_of()[0..n.to_u64()])
+}
+
+/// Insert `x` at index `i` (or at the end when `i` is past it).
+pub fn insert_str(mut v: Vec<str>, i: u64, x: str) {
+    let out: Vec<str> = []
+    for k in 0..v.len() {
+        if k == i { out.push(x.clone()) }
+        out.push(v[k].clone())
+    }
+    if i >= v.len() { out.push(x.clone()) }
+    v = out
+}
+
+/// The machine architecture (uname -m), e.g. arm64, x86_64, aarch64.
+pub fn machine_name() -> str needs { Sys } {
+    let buf = std.Vec.zeroed_u8(256)
+    let n = Sys.machine(mut buf)
+    if n <= 0 { return "unknown" }
+    bytes_to_str(buf.view_of()[0..n.to_u64()])
+}

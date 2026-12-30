@@ -1,0 +1,512 @@
+// pattern.blood — glob pattern matching, after zsh's Src/pattern.c.
+//
+// A pattern is text in which a backslash makes the next character literal
+// (quoted and substituted text arrive escaped this way from expansion).
+// Supported: * ? [...] [!...] [^...] [[:class:]] (a|b) <n-m>, and with
+// EXTENDED_GLOB: ^pat, pat~excl, x# (zero or more), x## (one or more),
+// and the (#i) case-insensitive flag.
+namespace bark
+
+pub enum PNode {
+    Lit(u8)
+    Any
+    Star
+    Class { neg: bool, spec: str }
+    Group(Vec<Vec<PNode>>)
+    Range { lo: i64, hi: i64, has_lo: bool, has_hi: bool }
+    Repeat { node: Vec<PNode>, min: u64 }
+}
+
+pub struct Pattern {
+    pub nodes: Vec<PNode>
+    pub negate: bool
+    pub excludes: Vec<Vec<PNode>>
+    pub icase: bool
+}
+
+/// True when `p` contains an unescaped glob operator.
+pub fn has_glob(p: str, extended: bool) -> bool {
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '*' || c == '?' { return true }
+        if c == '[' {
+            // only a bracket expression with a closing ] is a glob
+            let j = i + 1
+            if j < p.len() && (p.byte(j) == '!' || p.byte(j) == '^') { j += 1 }
+            if j < p.len() && p.byte(j) == ']' { j += 1 }
+            while j < p.len() && p.byte(j) != ']' {
+                if p.byte(j) == '\\' { j += 1 }
+                j += 1
+            }
+            if j < p.len() { return true }
+        }
+        if c == '(' {
+            // a group only counts if it holds an alternation or is a
+            // glob qualifier list (handled by glob.blood)
+            let j = i + 1
+            let d: u64 = 1
+            while j < p.len() && d > 0 {
+                let x = p.byte(j)
+                if x == '\\' { j += 1 }
+                else if x == '(' { d += 1 }
+                else if x == ')' { d -= 1 }
+                else if x == '|' && d == 1 { return true }
+                j += 1
+            }
+        }
+        if c == '<' && numeric_range_end(p, i) > 0 { return true }
+        if c == '<' && std.text.matches_at(p, i, "<->") { return true }
+        if extended && (c == '^' || c == '#' || c == '~') { return true }
+        i += 1
+    }
+    false
+}
+
+/// Remove backslash escapes.
+pub fn unescape(p: str) -> str {
+    if !p.contains("\\") { return p.clone() }
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '\\' && i + 1 < p.len() {
+            out.push_byte(p.byte(i + 1))
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    bytes_to_str(out.view_of())
+}
+
+/// Escape every character that is special to patterns or brace
+/// expansion, so that text matches literally.
+pub fn escape_pattern(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\\' || c == '*' || c == '?' || c == '[' || c == ']' || c == '(' || c == ')' || c == '|' || c == '{' || c == '}' || c == ',' || c == '^' || c == '#' || c == '~' || c == '<' || c == '>' || c == '=' || c == '\'' || c == '"' || c == '$' || c == '`' || c == ' ' || c == '\t' || c == '\n' || c == ':' || c == '/' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    bytes_to_str(out.view_of())
+}
+
+/// Find the ']' closing a bracket expression whose body starts at `i`.
+priv fn class_end(p: str, i: u64) -> u64 {
+    let j = i
+    if j < p.len() && (p.byte(j) == '!' || p.byte(j) == '^') { j += 1 }
+    if j < p.len() && p.byte(j) == ']' { j += 1 }
+    while j < p.len() {
+        let c = p.byte(j)
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '[' && j + 1 < p.len() && p.byte(j + 1) == ':' {
+            let k = j + 2
+            while k + 1 < p.len() && !(p.byte(k) == ':' && p.byte(k + 1) == ']') { k += 1 }
+            j = k + 2
+            continue
+        }
+        if c == ']' { return j }
+        j += 1
+    }
+    0
+}
+
+/// Compile pattern text [i, end) into nodes.
+priv fn compile_seq(p: str, start: u64, end: u64, ext: bool) -> Vec<PNode> {
+    let out: Vec<PNode> = []
+    let i = start
+    while i < end {
+        let c = p.byte(i)
+        if c == '\\' && i + 1 < end {
+            out.push(.Lit(p.byte(i + 1)))
+            i += 2
+            continue
+        }
+        if c == '*' {
+            if !(out.len() > 0 && out[out.len() - 1] is .Star) { out.push(.Star) }
+            i += 1
+            continue
+        }
+        if c == '?' {
+            out.push(.Any)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            let e = class_end(p, i + 1)
+            if e > 0 && e < end {
+                let body_start = i + 1
+                let neg = p.byte(body_start) == '!' || p.byte(body_start) == '^'
+                let s = if neg { body_start + 1 } else { body_start }
+                out.push(.Class { neg, spec: sub(p, s, e) })
+                i = e + 1
+                continue
+            }
+            out.push(.Lit('['))
+            i += 1
+            continue
+        }
+        if c == '(' {
+            let j = i + 1
+            let d: u64 = 1
+            let alts_at: Vec<u64> = [i + 1]
+            while j < end && d > 0 {
+                let x = p.byte(j)
+                if x == '\\' {
+                    j += 2
+                    continue
+                }
+                if x == '(' { d += 1 }
+                if x == ')' {
+                    d -= 1
+                    if d == 0 { break }
+                }
+                if x == '|' && d == 1 { alts_at.push(j + 1) }
+                j += 1
+            }
+            if j < end && d == 0 {
+                let alts: Vec<Vec<PNode>> = []
+                for k in 0..alts_at.len() {
+                    let a = alts_at[k]
+                    let b = if k + 1 < alts_at.len() { alts_at[k + 1] - 1 } else { j }
+                    alts.push(compile_seq(p, a, b, ext))
+                }
+                let node = PNode.Group(alts)
+                i = j + 1
+                if ext && i < end && p.byte(i) == '#' {
+                    let min: u64 = 0
+                    i += 1
+                    if i < end && p.byte(i) == '#' {
+                        min = 1
+                        i += 1
+                    }
+                    out.push(.Repeat { node: [node], min })
+                } else {
+                    out.push(node)
+                }
+                continue
+            }
+            out.push(.Lit('('))
+            i += 1
+            continue
+        }
+        if c == '<' {
+            let e = numeric_range_end(p, i)
+            let e2 = if std.text.matches_at(p, i, "<->") { i + 3 } else { e }
+            if e2 > 0 && e2 <= end {
+                let inner = sub(p, i + 1, e2 - 1)
+                let dash = inner.find("-") ?? 0
+                let lo_s = sub(inner, 0, dash)
+                let hi_s = sub(inner, dash + 1, inner.len())
+                out.push(.Range {
+                    lo: std.num.parse_i64(lo_s) ?? 0, hi: std.num.parse_i64(hi_s) ?? 0,
+                    has_lo: lo_s != "", has_hi: hi_s != "",
+                })
+                i = e2
+                continue
+            }
+        }
+        if ext && c == '#' && out.len() > 0 {
+            let min: u64 = 0
+            i += 1
+            if i < end && p.byte(i) == '#' {
+                min = 1
+                i += 1
+            }
+            let last = try out.pop()
+            if last is .Ok(n) { out.push(.Repeat { node: [n], min }) }
+            continue
+        }
+        out.push(.Lit(c))
+        i += 1
+    }
+    out
+}
+
+/// Compile a whole pattern, handling the EXTENDED_GLOB prefix forms.
+pub fn compile_pattern(p: str, ext: bool) -> Pattern {
+    let text = p.clone()
+    let icase = false
+    if ext && std.text.matches_at(text, 0, "(#i)") {
+        icase = true
+        text = sub(text, 4, text.len())
+    }
+    let negate = false
+    if ext && text.len() > 1 && text.byte(0) == '^' {
+        negate = true
+        text = sub(text, 1, text.len())
+    }
+    let excludes: Vec<Vec<PNode>> = []
+    let main_end = text.len()
+    if ext {
+        // split on unescaped, top-level '~' (not at the very start)
+        let cuts: Vec<u64> = []
+        let i: u64 = 1
+        let d: u64 = 0
+        while i < text.len() {
+            let c = text.byte(i)
+            if c == '\\' {
+                i += 2
+                continue
+            }
+            if c == '(' { d += 1 }
+            if c == ')' && d > 0 { d -= 1 }
+            if c == '~' && d == 0 { cuts.push(i) }
+            i += 1
+        }
+        if cuts.len() > 0 {
+            main_end = cuts[0]
+            for k in 0..cuts.len() {
+                let a = cuts[k] + 1
+                let b = if k + 1 < cuts.len() { cuts[k + 1] } else { text.len() }
+                excludes.push(compile_seq(text, a, b, ext))
+            }
+        }
+    }
+    Pattern { nodes: compile_seq(text, 0, main_end, ext), negate, excludes, icase }
+}
+
+priv fn fold(c: u8, icase: bool) -> u8 {
+    if icase { std.text.ascii_lower(c) } else { c }
+}
+
+priv fn class_has(name: str, c: u8) -> bool {
+    match name {
+        "alpha" => std.text.is_ascii_alpha(c) || c >= 128,
+        "digit" => std.text.is_ascii_digit(c),
+        "alnum" => std.text.is_ascii_alnum(c) || c >= 128,
+        "upper" => std.text.is_ascii_upper(c),
+        "lower" => std.text.is_ascii_lower(c),
+        "space" => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12,
+        "blank" => c == ' ' || c == '\t',
+        "punct" => c > 32 && c < 127 && !std.text.is_ascii_alnum(c),
+        "xdigit" => std.text.is_ascii_hexdigit(c),
+        "cntrl" => c < 32 || c == 127,
+        "print" => c >= 32 && c != 127,
+        "graph" => c > 32 && c != 127,
+        "word" => std.text.is_ascii_alnum(c) || c == '_',
+        _ => false,
+    }
+}
+
+/// Does bracket body `spec` contain character `c` (a code point)?
+priv fn class_match(spec: str, c: u32, icase: bool) -> bool {
+    let i: u64 = 0
+    while i < spec.len() {
+        let b = spec.byte(i)
+        if b == '[' && i + 1 < spec.len() && spec.byte(i + 1) == ':' {
+            let k = i + 2
+            while k + 1 < spec.len() && !(spec.byte(k) == ':' && spec.byte(k + 1) == ']') { k += 1 }
+            let name = sub(spec, i + 2, k)
+            if c < 256 && class_has(name, c.to_u8()) { return true }
+            i = k + 2
+            continue
+        }
+        let lo: u32 = 0
+        if b == '\\' && i + 1 < spec.len() {
+            lo = spec.byte(i + 1).to_u32()
+            i += 2
+        } else {
+            let d = std.text.decode_char(spec, i)
+            let dc: u32 = d.c
+            lo = dc
+            i += d.len
+        }
+        if i + 1 < spec.len() && spec.byte(i) == '-' {
+            let hi: u32 = 0
+            let j = i + 1
+            if spec.byte(j) == '\\' && j + 1 < spec.len() {
+                hi = spec.byte(j + 1).to_u32()
+                j += 2
+            } else {
+                let d = std.text.decode_char(spec, j)
+                let dc: u32 = d.c
+                hi = dc
+                j += d.len
+            }
+            i = j
+            if c >= lo && c <= hi { return true }
+            if icase && c < 128 {
+                let l = std.text.ascii_lower(c.to_u8()).to_u32()
+                let u = std.text.ascii_upper(c.to_u8()).to_u32()
+                if (l >= lo && l <= hi) || (u >= lo && u <= hi) { return true }
+            }
+            continue
+        }
+        if lo == c { return true }
+        if icase && c < 128 && lo < 128 && std.text.ascii_lower(lo.to_u8()) == std.text.ascii_lower(c.to_u8()) { return true }
+    }
+    false
+}
+
+/// Join nodes[ni+1..] after `head`.
+priv fn with_rest(head: Vec<PNode>, nodes: Vec<PNode>, ni: u64) -> Vec<PNode> {
+    let out: Vec<PNode> = head.clone()
+    for k in ni + 1..nodes.len() { out.push(nodes[k].clone()) }
+    out
+}
+
+/// Match nodes[ni..] against s[si..] exactly.
+priv fn match_from(nodes: Vec<PNode>, ni: u64, s: str, si: u64, icase: bool) -> bool {
+    let n = ni
+    let i = si
+    while n < nodes.len() {
+        match nodes[n] {
+            .Lit(c) => {
+                if i >= s.len() || fold(s.byte(i), icase) != fold(c, icase) { return false }
+                i += 1
+                n += 1
+            }
+            .Any => {
+                if i >= s.len() { return false }
+                i += std.num.max(1, std.text.scalar_len(s.byte(i)))
+                if i > s.len() { i = s.len() }
+                n += 1
+            }
+            .Star => {
+                if n + 1 == nodes.len() { return true }
+                // fast path: next node is a literal; only try where it occurs
+                let k = i
+                while k <= s.len() {
+                    if match_from(nodes, n + 1, s, k, icase) { return true }
+                    if k == s.len() { break }
+                    k += std.num.max(1, std.text.scalar_len(s.byte(k)))
+                    if k > s.len() { break }
+                }
+                return false
+            }
+            .Class { neg, spec } => {
+                if i >= s.len() { return false }
+                let c: u32 = 0
+                let w: u64 = 1
+                if s.byte(i) < 128 {
+                    c = s.byte(i).to_u32()
+                } else {
+                    let d = std.text.decode_char_bounded(s, i, s.len())
+                    let dc: u32 = d.c
+                    c = dc
+                    w = std.num.max(1, d.len)
+                }
+                if class_match(spec, c, icase) == neg { return false }
+                i += w
+                n += 1
+            }
+            .Group(alts) => {
+                for alt in alts {
+                    if match_from(with_rest(alt, nodes, n), 0, s, i, icase) { return true }
+                }
+                return false
+            }
+            .Range { lo, hi, has_lo, has_hi } => {
+                let e = i
+                while e < s.len() && std.text.is_ascii_digit(s.byte(e)) { e += 1 }
+                if e == i { return false }
+                let k = e
+                while k > i {
+                    let v = std.num.parse_i64(sub(s, i, k)) ?? -1
+                    let ok = v >= 0 && (!has_lo || v >= lo) && (!has_hi || v <= hi)
+                    if ok && match_from(nodes, n + 1, s, k, icase) { return true }
+                    k -= 1
+                }
+                return false
+            }
+            .Repeat { node, min } => {
+                // try ever more repetitions, then the rest
+                return match_repeat(node, min, nodes, n, s, i, icase, 0)
+            }
+        }
+    }
+    i == s.len()
+}
+
+priv fn match_repeat(node: Vec<PNode>, min: u64, nodes: Vec<PNode>, n: u64, s: str, i: u64, icase: bool, count: u64) -> bool {
+    if count >= min && match_from(nodes, n + 1, s, i, icase) { return true }
+    if i >= s.len() || count > s.len() { return false }
+    // match one more copy of `node` at every possible end position
+    let e = i + 1
+    while e <= s.len() {
+        if match_from(node, 0, sub(s, i, e), 0, icase) {
+            if match_repeat(node, min, nodes, n, s, e, icase, count + 1) { return true }
+        }
+        e += 1
+    }
+    false
+}
+
+pub fn Pattern.matches(p: Pattern, s: str) -> bool {
+    let m = match_from(p.nodes, 0, s, 0, p.icase)
+    if m {
+        for ex in p.excludes {
+            if match_from(ex, 0, s, 0, p.icase) { return p.negate }
+        }
+    }
+    m != p.negate
+}
+
+/// Match `s` against pattern text `pat`.
+pub fn pattern_match(pat: str, s: str, ext: bool) -> bool {
+    compile_pattern(pat, ext).matches(s)
+}
+
+/// Length of the shortest (or longest) prefix of `s` matching `pat`, for
+/// ${x#pat} and ${x##pat}.  `.None` when no prefix matches.
+pub fn match_prefix(pat: Pattern, s: str, longest: bool) -> Option<u64> {
+    if longest {
+        let k = s.len()
+        while true {
+            if s.is_char_boundary(k) && pat.matches(sub(s, 0, k)) { return .Some(k) }
+            if k == 0 { break }
+            k -= 1
+        }
+    } else {
+        for k in 0..s.len() + 1 {
+            if s.is_char_boundary(k) && pat.matches(sub(s, 0, k)) { return .Some(k) }
+        }
+    }
+    .None
+}
+
+/// Start of the shortest (or longest) suffix of `s` matching `pat`.
+pub fn match_suffix(pat: Pattern, s: str, longest: bool) -> Option<u64> {
+    if longest {
+        for k in 0..s.len() + 1 {
+            if s.is_char_boundary(k) && pat.matches(sub(s, k, s.len())) { return .Some(k) }
+        }
+    } else {
+        let k = s.len()
+        while true {
+            if s.is_char_boundary(k) && pat.matches(sub(s, k, s.len())) { return .Some(k) }
+            if k == 0 { break }
+            k -= 1
+        }
+    }
+    .None
+}
+
+/// The first (longest) match of `pat` in `s` at or after `from`:
+/// (start, end).
+pub fn match_anywhere(pat: Pattern, s: str, from: u64) -> Option<(u64, u64)> {
+    for a in from..s.len() + 1 {
+        if !s.is_char_boundary(a) { continue }
+        let b = s.len()
+        while b >= a {
+            if s.is_char_boundary(b) && pat.matches(sub(s, a, b)) {
+                if b > a || a == s.len() || true { return .Some((a, b)) }
+            }
+            if b == a { break }
+            b -= 1
+        }
+    }
+    .None
+}

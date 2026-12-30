@@ -1,0 +1,316 @@
+// glob.blood — filename generation, after zsh's Src/glob.c.
+//
+// Patterns arrive escaped (see subst.blood).  Each '/'-separated component
+// is matched against directory listings; "**/" matches any number of
+// directories ("***/" also follows symlinks).  A trailing "(...)" holding
+// glob qualifiers filters and orders the results.
+namespace bark
+
+priv struct Quals {
+    types: str          // required types, e.g. "/" or "."
+    negate_types: bool
+    null: bool
+    dots: bool
+    sort_key: u8        // 'n' name, 'm' mtime, 'L' size, 0 default
+    sort_desc: bool
+    no_sort: bool
+    sel_from: i64
+    sel_to: i64
+    has_sel: bool
+    follow: bool
+}
+
+priv fn Quals.none() -> Quals {
+    Quals { types: "", negate_types: false, null: false, dots: false, sort_key: 0, sort_desc: false, no_sort: false, sel_from: 0, sel_to: 0, has_sel: false, follow: false }
+}
+
+/// Position of a trailing qualifier group "(...)", or 0.
+priv fn qual_start(p: str) -> u64 {
+    if p.len() < 3 || p.byte(p.len() - 1) != ')' { return 0 }
+    if p.len() >= 2 && p.byte(p.len() - 2) == '\\' { return 0 }
+    let i = p.len() - 1
+    while i > 0 {
+        i -= 1
+        let c = p.byte(i)
+        if c == '(' {
+            if i > 0 && p.byte(i - 1) == '\\' { return 0 }
+            let body = sub(p, i + 1, p.len() - 1)
+            if body.contains("|") || body.len() == 0 { return 0 }
+            if body.starts_with("#") { return 0 }
+            for k in 0..body.len() {
+                let b = body.byte(k)
+                let ok = b == '/' || b == '.' || b == '@' || b == '*' || b == '=' || b == 'p' || b == '%' || b == 'N' || b == 'D' || b == '^' || b == '-' || b == 'o' || b == 'O' || b == 'n' || b == 'm' || b == 'L' || b == '[' || b == ']' || b == ',' || std.text.is_ascii_digit(b) || b == 'r' || b == 'w' || b == 'x' || b == 'a' || b == 'c'
+                if !ok { return 0 }
+            }
+            return i
+        }
+        if c == ')' { return 0 }
+    }
+    0
+}
+
+pub fn strip_quals(p: str) -> str {
+    let q = qual_start(p)
+    if q > 0 { sub(p, 0, q) } else { p.clone() }
+}
+
+pub fn glob_has_null_qual(p: str) -> bool {
+    let q = qual_start(p)
+    q > 0 && sub(p, q, p.len()).contains("N")
+}
+
+pub fn has_glob_or_quals(p: str, ext: bool) -> bool {
+    if qual_start(p) > 0 { return true }
+    has_glob(p, ext)
+}
+
+priv fn parse_quals(q: str) -> Quals {
+    let out = Quals.none()
+    let i: u64 = 0
+    while i < q.len() {
+        let c = q.byte(i)
+        i += 1
+        if c == '/' || c == '.' || c == '@' || c == '*' || c == '=' || c == 'p' || c == '%' {
+            out.types.push_byte(c)
+        } else if c == '^' {
+            out.negate_types = !out.negate_types
+        } else if c == 'N' {
+            out.null = true
+        } else if c == 'D' {
+            out.dots = true
+        } else if c == '-' {
+            out.follow = true
+        } else if (c == 'o' || c == 'O') && i < q.len() {
+            let k = q.byte(i)
+            i += 1
+            out.sort_desc = c == 'O'
+            if k == 'N' { out.no_sort = true } else { out.sort_key = k }
+            // om/oL sort newest/biggest first, like zsh
+            if k == 'm' || k == 'L' || k == 'a' || k == 'c' { out.sort_desc = !out.sort_desc }
+        } else if c == '[' {
+            let e = i
+            while e < q.len() && q.byte(e) != ']' { e += 1 }
+            let body = sub(q, i, e)
+            i = e + 1
+            let parts = body.split(",")
+            out.has_sel = true
+            out.sel_from = std.num.parse_i64(parts[0]) ?? 1
+            out.sel_to = if parts.len() > 1 { std.num.parse_i64(parts[1]) ?? out.sel_from } else { out.sel_from }
+        }
+    }
+    out
+}
+
+priv fn type_ok(path: str, q: Quals) -> bool needs { Sys } {
+    if q.types == "" { return true }
+    let st = stat_path(path, q.follow)
+    let ok = false
+    if st is .Some(s) {
+        for i in 0..q.types.len() {
+            let t = q.types.byte(i)
+            let m = if t == '/' { s.is_dir() }
+                else if t == '.' { s.is_reg() }
+                else if t == '@' { s.is_link() }
+                else if t == '*' { s.is_reg() && (s.mode & 73) != 0 }
+                else if t == '=' { s.kind() == S_IFSOCK }
+                else if t == 'p' { s.kind() == S_IFIFO }
+                else if t == '%' { s.kind() == S_IFCHR || s.kind() == S_IFBLK }
+                else { false }
+            if m { ok = true }
+        }
+    }
+    ok != q.negate_types
+}
+
+/// Split escaped pattern `p` on unescaped '/'.
+priv fn split_components(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '/' {
+            out.push(sub(p, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(sub(p, start, p.len()))
+    out
+}
+
+priv fn join_path(base: str, name: str) -> str {
+    if base == "" { return name.clone() }
+    if base.ends_with("/") {
+        let t = base.clone()
+        t.push(name)
+        return t
+    }
+    let t = base.clone()
+    t.push("/")
+    t.push(name)
+    t
+}
+
+/// `base` and every directory below it (for "**/").
+priv fn walk_dirs(base: str, dots: bool, follow: bool, mut out: Vec<str>, depth: u64) needs { Sys } {
+    if depth > 64 { return }
+    let dir = if base == "" { "." } else { base.clone() }
+    let names = list_dir(dir) ?? []
+    names.sort()
+    for name in names {
+        if !dots && name.starts_with(".") { continue }
+        let path = join_path(base, name)
+        let st = stat_path(path, follow)
+        if st is .Some(s) {
+            if s.is_dir() {
+                out.push(path.clone())
+                walk_dirs(path, dots, follow, mut out, depth + 1)
+            }
+        }
+    }
+}
+
+/// Expand an escaped glob pattern.  `.None` when nothing matches.
+pub fn glob_expand(mut sh: Shell, p: str) -> Option<Vec<str>> needs { Sys } {
+    let q = qual_start(p)
+    let quals = if q > 0 { parse_quals(sub(p, q + 1, p.len() - 1)) } else { Quals.none() }
+    let pat = if q > 0 { sub(p, 0, q) } else { p.clone() }
+    let ext = sh.opt("extendedglob")
+    let dots = sh.opt("globdots") || quals.dots
+    let comps = split_components(pat)
+    let paths: Vec<str> = [""]
+    let start: u64 = 0
+    if comps.len() > 1 && comps[0] == "" {
+        paths = ["/"]
+        start = 1
+    }
+    let trailing_slash = comps.len() > 1 && comps[comps.len() - 1] == ""
+    let end = if trailing_slash { comps.len() - 1 } else { comps.len() }
+    let k = start
+    while k < end {
+        let comp = comps[k].clone()
+        let last = k + 1 == end
+        if (comp == "**" || comp == "***") && (!last || trailing_slash) {
+            let next: Vec<str> = []
+            for base in paths {
+                next.push(base.clone())
+                walk_dirs(base, dots, comp == "***", mut next, 0)
+            }
+            paths = next
+            k += 1
+            continue
+        }
+        if has_glob(comp, ext) {
+            let cp = compile_pattern(comp, ext)
+            let literal_dot = comp.starts_with(".") || comp.starts_with("\\.")
+            let next: Vec<str> = []
+            for base in paths {
+                let dir = if base == "" { "." } else { base.clone() }
+                if !last && !is_dir(dir) { continue }
+                let names = list_dir(dir) ?? []
+                for name in names {
+                    if name.starts_with(".") && !dots && !literal_dot { continue }
+                    if cp.matches(name) {
+                        let path = join_path(base, name)
+                        if !last && !is_dir(path) { continue }
+                        next.push(path)
+                    }
+                }
+            }
+            paths = next
+        } else {
+            let lit = unescape(comp)
+            let next: Vec<str> = []
+            for base in paths {
+                let path = join_path(base, lit)
+                if exists(path) { next.push(path) }
+            }
+            paths = next
+        }
+        if paths.len() == 0 { break }
+        k += 1
+    }
+    let out: Vec<str> = []
+    for path in paths {
+        if path == "" || path == "/" && start == 1 && end == 1 { continue }
+        if trailing_slash {
+            if !is_dir(path) { continue }
+            let t = path.clone()
+            t.push("/")
+            if type_ok(path, quals) { out.push(t) }
+            continue
+        }
+        if type_ok(path, quals) {
+            if sh.opt("markdirs") && is_dir(path) {
+                let t = path.clone()
+                t.push("/")
+                out.push(t)
+            } else {
+                out.push(path.clone())
+            }
+        }
+    }
+    if !quals.no_sort {
+        if quals.sort_key == 'm' || quals.sort_key == 'L' {
+            let keys: Vec<i64> = []
+            for s in out {
+                let key: i64 = if stat_path(s, true) is .Some(st) { if quals.sort_key == 'm' { st.mtime } else { st.size } } else { 0 }
+                keys.push(key)
+            }
+            let idx: Vec<u64> = []
+            for i in 0..out.len() { idx.push(i) }
+            idx.sort_by { a, b => keys[a].cmp(keys[b]) }
+            let sorted: Vec<str> = []
+            for i in idx { sorted.push(out[i].clone()) }
+            out = sorted
+        } else if sh.opt("numericglobsort") {
+            out.sort_by { a, b => natural_cmp(a, b) }
+        } else {
+            out.sort()
+        }
+        if quals.sort_desc { out.reverse() }
+    }
+    if quals.has_sel {
+        let n = out.len().to_i64()
+        let a = if quals.sel_from < 0 { n + quals.sel_from } else { quals.sel_from - 1 }
+        let b = if quals.sel_to < 0 { n + quals.sel_to } else { quals.sel_to - 1 }
+        let sel: Vec<str> = []
+        let i = std.num.max(a, 0)
+        while i <= b && i < n {
+            sel.push(out[i.to_u64()].clone())
+            i += 1
+        }
+        out = sel
+    }
+    if out.len() == 0 { return .None }
+    .Some(out)
+}
+
+/// Compare strings treating digit runs as numbers.
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(j)
+        if std.text.is_ascii_digit(x) && std.text.is_ascii_digit(y) {
+            let si = i
+            let sj = j
+            while i < a.len() && std.text.is_ascii_digit(a.byte(i)) { i += 1 }
+            while j < b.len() && std.text.is_ascii_digit(b.byte(j)) { j += 1 }
+            let nx = std.num.parse_u64(sub(a, si, i)) ?? 0
+            let ny = std.num.parse_u64(sub(b, sj, j)) ?? 0
+            if nx != ny { return nx.cmp(ny) }
+            continue
+        }
+        if x != y { return x.cmp(y) }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}

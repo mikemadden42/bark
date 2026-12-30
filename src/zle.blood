@@ -1,0 +1,945 @@
+// zle.blood — the line editor, after zsh's Src/Zle (zle_main.c,
+// zle_refresh.c, zle_hist.c, zle_misc.c, zle_word.c, zle_tricky.c).
+//
+// Emacs-style key bindings, history movement and prefix search,
+// incremental search (^R), a kill ring, and completion of commands,
+// files, directories, variables, users and options with a column listing
+// and AUTO_MENU cycling on repeated TAB.
+namespace bark
+
+pub enum ZleResult {
+    Line(str)
+    Interrupted
+    Eof
+}
+
+priv struct Zle {
+    buf: Vec<str>
+    cursor: u64
+    prompt: str
+    pwidth: u64
+    cur_row: u64
+    hist_idx: u64
+    saved_line: Vec<str>
+    // completion menu state
+    menu: Vec<str>
+    menu_idx: u64
+    menu_start: u64
+    menu_end: u64
+    menu_active: bool
+    last_tab: bool
+    // incremental search
+    searching: bool
+    search: str
+    search_idx: u64
+    search_fail: bool
+    // yank-last-arg cycling
+    last_arg_depth: u64
+    last_arg_len: u64
+    last_was_lastarg: bool
+    status_line: str
+}
+
+priv fn chars_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for ch in s.chars() { out.push(std.text.from_scalar(ch)) }
+    out
+}
+
+priv fn Zle.text(z: Zle) -> str {
+    let s = ""
+    for c in z.buf { s.push(c) }
+    s
+}
+
+priv fn Zle.text_range(z: Zle, a: u64, b: u64) -> str {
+    let s = ""
+    for k in a..b { s.push(z.buf[k]) }
+    s
+}
+
+priv fn Zle.set_text(mut z: Zle, s: str) {
+    z.buf = chars_of(s)
+    z.cursor = z.buf.len()
+}
+
+priv fn width_of(cs: Vec<str>, a: u64, b: u64) -> u64 {
+    let w: u64 = 0
+    for k in a..b {
+        let c = cs[k].clone()
+        if c.len() == 1 && c.byte(0) < 32 { w += 2 } else { w += std.text.str_width(c) }
+    }
+    w
+}
+
+priv fn display_char(c: str) -> str {
+    if c.len() == 1 && c.byte(0) < 32 {
+        let t = "^"
+        t.push_byte((c.byte(0) + 64) & 127)
+        return t
+    }
+    if c == "\u{7f}" { return "^?" }
+    c.clone()
+}
+
+/// Redraw the prompt's last line, the buffer and any status line, and put
+/// the cursor in place.
+priv fn Zle.refresh(mut z: Zle) needs { Sys } {
+    let cols = std.num.max(Sys.term_width(), 1).to_u64()
+    let o = "\r"
+    if z.cur_row > 0 { o.push("\u{1b}[${z.cur_row}A") }
+    o.push("\u{1b}[J")
+    o.push(z.prompt)
+    for c in z.buf { o.push(display_char(c)) }
+    let end_w = z.pwidth + width_of(z.buf, 0, z.buf.len())
+    if end_w > 0 && end_w % cols == 0 { o.push(" \r") }
+    let end_row = end_w / cols
+    let now_row = end_row
+    if z.status_line != "" {
+        o.push("\r\n")
+        o.push(z.status_line)
+        now_row = end_row + 1 + visible_width(z.status_line) / cols
+    }
+    let cw = z.pwidth + width_of(z.buf, 0, z.cursor)
+    let trow = cw / cols
+    let tcol = cw % cols
+    if now_row > trow { o.push("\u{1b}[${now_row - trow}A") }
+    o.push("\r")
+    if tcol > 0 { o.push("\u{1b}[${tcol}C") }
+    z.cur_row = trow
+    fd_write(1, o)
+}
+
+/// Move below the edited text, ready for output.
+priv fn Zle.finish(mut z: Zle) needs { Sys } {
+    z.status_line = ""
+    z.cursor = z.buf.len()
+    z.refresh()
+    fd_write(1, "\r\n")
+    z.cur_row = 0
+}
+
+priv fn read_byte() -> i32 needs { Sys } {
+    let b = std.Vec.zeroed_u8(1)
+    while true {
+        let n = Sys.read_intr(0, mut b)
+        if n == 1 { return b[0].to_i32() }
+        if n == 0 { return -1 }
+        if n == (0 - EINTR).to_i64() {
+            if Sys.sigint_pending() > 0 { return 3 }
+            if Sys.sigwinch_pending() > 0 { return -2 }
+            continue
+        }
+        return -1
+    }
+    -1
+}
+
+/// Read the rest of a UTF-8 sequence that starts with `first`.
+priv fn read_utf8(first: i32) -> str needs { Sys } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(first.to_u8())
+    let need: u64 = if first >= 240 { 3 } else if first >= 224 { 2 } else if first >= 192 { 1 } else { 0 }
+    for _ in 0..need {
+        let b = read_byte()
+        if b < 0 { break }
+        bytes.push_byte(b.to_u8())
+    }
+    bytes_to_str(bytes.view_of())
+}
+
+priv fn is_word_char(c: str) -> bool {
+    if c.len() != 1 { return true }
+    let b = c.byte(0)
+    std.text.is_ascii_alnum(b) || b == '_' || b == '*' || b == '?' || b == '-' || b == '.' || b == '[' || b == ']' || b == '~' || b == '&' || b == '!' || b == '#' || b == '$' || b == '%' || b == '^' || b == '(' || b == ')' || b == '{' || b == '}' || b == '<' || b == '>'
+}
+
+priv fn Zle.word_left(z: Zle) -> u64 {
+    let i = z.cursor
+    while i > 0 && !is_word_char(z.buf[i - 1]) { i -= 1 }
+    while i > 0 && is_word_char(z.buf[i - 1]) { i -= 1 }
+    i
+}
+
+priv fn Zle.word_right(z: Zle) -> u64 {
+    let i = z.cursor
+    let n = z.buf.len()
+    while i < n && !is_word_char(z.buf[i]) { i += 1 }
+    while i < n && is_word_char(z.buf[i]) { i += 1 }
+    i
+}
+
+/// Delete [a, b) and put it on the kill ring.
+priv fn Zle.kill(mut z: Zle, mut sh: Shell, a: u64, b: u64) {
+    if a >= b { return }
+    sh.kill_ring = z.text_range(a, b)
+    let rest: Vec<str> = []
+    for k in 0..a { rest.push(z.buf[k].clone()) }
+    for k in b..z.buf.len() { rest.push(z.buf[k].clone()) }
+    z.buf = rest
+    z.cursor = a
+}
+
+priv fn Zle.insert(mut z: Zle, s: str) {
+    for c in chars_of(s) {
+        insert_str(mut z.buf, z.cursor, c)
+        z.cursor += 1
+    }
+}
+
+priv fn Zle.delete_range(mut z: Zle, a: u64, b: u64) {
+    let rest: Vec<str> = []
+    for k in 0..a { rest.push(z.buf[k].clone()) }
+    for k in b..z.buf.len() { rest.push(z.buf[k].clone()) }
+    z.buf = rest
+    z.cursor = a
+}
+
+// ---------- history ----------
+
+priv fn Zle.history_go(mut z: Zle, sh: Shell, idx: u64) {
+    let n = sh.history.len()
+    if z.hist_idx == n { z.saved_line = z.buf.clone() }
+    z.hist_idx = idx
+    if idx == n {
+        z.buf = z.saved_line.clone()
+    } else {
+        z.buf = chars_of(sh.history[idx])
+    }
+    z.cursor = z.buf.len()
+}
+
+/// Up/down with the text before the cursor as a prefix (zsh's
+/// history-beginning-search-backward) when the line is non-empty.
+priv fn Zle.history_step(mut z: Zle, sh: Shell, back: bool) {
+    let n = sh.history.len()
+    let prefix = z.text_range(0, z.cursor)
+    let use_prefix = prefix != "" && z.cursor < z.buf.len() || (prefix != "" && z.hist_idx == n)
+    let i = z.hist_idx
+    let current = z.text()
+    while true {
+        if back {
+            if i == 0 { return }
+            i -= 1
+        } else {
+            if i >= n { return }
+            i += 1
+        }
+        if i == n {
+            let keep = z.cursor
+            z.history_go(sh, n)
+            if use_prefix { z.cursor = std.num.min(keep, z.buf.len()) }
+            return
+        }
+        let h = sh.history[i].clone()
+        if h == current { continue }
+        if !use_prefix || h.starts_with(prefix) {
+            let keep = z.cursor
+            z.history_go(sh, i)
+            if use_prefix { z.cursor = std.num.min(keep, z.buf.len()) }
+            return
+        }
+    }
+}
+
+// ---------- incremental search ----------
+
+priv fn Zle.search_update(mut z: Zle, sh: Shell, from: u64, skip_current: bool) {
+    let i = from
+    let first = true
+    z.search_fail = false
+    if z.search == "" {
+        z.status_line = "bck-i-search: _"
+        return
+    }
+    while true {
+        if !(first && !skip_current) {
+            if i == 0 {
+                z.search_fail = true
+                break
+            }
+            i -= 1
+        }
+        first = false
+        if i < sh.history.len() && sh.history[i].contains(z.search) {
+            z.search_idx = i
+            z.buf = chars_of(sh.history[i])
+            let p = sh.history[i].find(z.search) ?? 0
+            z.cursor = chars_of(sub(sh.history[i], 0, p)).len()
+            break
+        }
+        if i >= sh.history.len() {
+            if i == 0 {
+                z.search_fail = true
+                break
+            }
+        }
+    }
+    z.status_line = "${if z.search_fail { "failing " } else { "" }}bck-i-search: ${z.search}_"
+}
+
+// ---------- completion ----------
+
+priv fn shell_escape_word(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c = std.text.from_scalar(ch)
+        if c.len() == 1 {
+            let b = c.byte(0)
+            if b == ' ' || b == '\t' || b == '\'' || b == '"' || b == '\\' || b == '$' || b == '`' || b == '&' || b == ';' || b == '|' || b == '<' || b == '>' || b == '(' || b == ')' || b == '*' || b == '?' || b == '[' || b == ']' || b == '#' || b == '!' || b == '{' || b == '}' || b == '~' && out == "" {
+                out.push("\\")
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn common_prefix(items: Vec<str>) -> str {
+    if items.len() == 0 { return "" }
+    let p = items[0].clone()
+    for it in items {
+        let n: u64 = 0
+        let m = std.num.min(p.len(), it.len())
+        while n < m && p.byte(n) == it.byte(n) { n += 1 }
+        // keep whole UTF-8 sequences
+        while n > 0 && n < p.len() && p.byte(n) >= 128 && p.byte(n) < 192 { n -= 1 }
+        p = sub(p, 0, n)
+    }
+    p
+}
+
+/// The start of the word being completed (an unquoted-blank boundary).
+priv fn word_start(text: str) -> u64 {
+    let start: u64 = 0
+    let i: u64 = 0
+    let q: u8 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if q != 0 {
+            if c == q { q = 0 }
+            i += 1
+            continue
+        }
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '\'' || c == '"' {
+            q = c
+            i += 1
+            continue
+        }
+        if is_blank(c) || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '<' || c == '>' || c == '`' {
+            start = i + 1
+        }
+        i += 1
+    }
+    std.num.min(start, text.len())
+}
+
+/// Whether the word at `start` is in command position.
+priv fn in_command_position(text: str, start: u64) -> bool {
+    let i = start
+    while i > 0 {
+        let c = text.byte(i - 1)
+        if is_blank(c) {
+            i -= 1
+            continue
+        }
+        if c == ';' || c == '|' || c == '&' || c == '(' || c == '{' || c == '`' || c == '\n' { return true }
+        // previous word: command position if it is a precommand/reserved word
+        let e = i
+        let s = e
+        while s > 0 && !is_blank(text.byte(s - 1)) && text.byte(s - 1) != ';' && text.byte(s - 1) != '|' && text.byte(s - 1) != '&' { s -= 1 }
+        let w = sub(text, s, e)
+        return w == "sudo" || w == "noglob" || w == "nocorrect" || w == "command" || w == "builtin" || w == "exec" || w == "time" || w == "nohup" || w == "env" || w == "then" || w == "do" || w == "else" || w == "if" || w == "while" || w == "until" || w == "!" || w == "xargs" || w == "doas"
+    }
+    true
+}
+
+/// The command word of the segment containing `start`.
+priv fn command_word(text: str, start: u64) -> str {
+    let s = start
+    while s > 0 {
+        let c = text.byte(s - 1)
+        if c == ';' || c == '|' || c == '&' || c == '(' || c == '\n' { break }
+        s -= 1
+    }
+    while s < text.len() && is_blank(text.byte(s)) { s += 1 }
+    let e = s
+    while e < text.len() && !is_blank(text.byte(e)) { e += 1 }
+    sub(text, s, e)
+}
+
+priv fn file_matches(sh: Shell, word: str, dirs_only: bool, exec_only: bool) -> Vec<str> needs { Sys } {
+    let w = unescape_typed(word)
+    // ~user completion
+    if w.starts_with("~") && !w.contains("/") {
+        return Vec.new()
+    }
+    let expanded = w.clone()
+    let tilde_prefix = ""
+    if w.starts_with("~/") || w == "~" {
+        tilde_prefix = "~"
+        expanded = sh.home().concat(sub(w, 1, w.len()))
+    } else if w.starts_with("~") {
+        let slash = w.find("/") ?? w.len()
+        let user = sub(w, 1, slash)
+        if user_home(user) is .Some(h) {
+            tilde_prefix = sub(w, 0, slash)
+            expanded = h.concat(sub(w, slash, w.len()))
+        }
+    }
+    let slash = expanded.rfind("/") ?? std.u64.MAX
+    let dir = if slash == std.u64.MAX { "." } else if slash == 0 { "/" } else { sub(expanded, 0, slash) }
+    let base = if slash == std.u64.MAX { expanded.clone() } else { sub(expanded, slash + 1, expanded.len()) }
+    let shown_dir = if slash == std.u64.MAX { "" } else { sub(w, 0, (w.rfind("/") ?? 0) + 1) }
+    let _ = tilde_prefix
+    let names = list_dir(dir) ?? []
+    let out: Vec<str> = []
+    let icase = !sh.opt("casematch")
+    for n in names {
+        if n == "." || n == ".." { continue }
+        if n.starts_with(".") && !base.starts_with(".") && !sh.opt("globdots") { continue }
+        let ok = n.starts_with(base) || (icase && std.text.lower(n).starts_with(std.text.lower(base)))
+        if !ok { continue }
+        let full = join_path_str(dir, n)
+        let d = is_dir(full)
+        if dirs_only && !d { continue }
+        if exec_only && !d && !is_executable_file(full) { continue }
+        out.push(shown_dir.concat(n).concat(if d { "/" } else { "" }))
+    }
+    out.sort()
+    out
+}
+
+/// Remove the backslash escaping the user typed.
+priv fn unescape_typed(w: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        if c == '\\' && i + 1 < w.len() {
+            out.push(sub(w, i + 1, i + 2))
+            i += 2
+            continue
+        }
+        if c == '\'' || c == '"' {
+            i += 1
+            continue
+        }
+        let n = std.num.max(1, std.text.scalar_len(c))
+        out.push(sub(w, i, std.num.min(i + n, w.len())))
+        i += n
+    }
+    out
+}
+
+priv fn command_matches(sh: Shell, prefix: str) -> Vec<str> needs { Sys } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for b in builtin_names() {
+        if b.starts_with(prefix) && seen.insert(b.clone()) { out.push(b.clone()) }
+    }
+    for r in reserved_names() {
+        if r.starts_with(prefix) && seen.insert(r.clone()) { out.push(r.clone()) }
+    }
+    for k in sh.funcs.keys_view() {
+        if k.starts_with(prefix) && !k.starts_with("(") && seen.insert(k.clone()) { out.push(k.clone()) }
+    }
+    for k in sh.aliases.keys_view() {
+        if k.starts_with(prefix) && seen.insert(k.clone()) { out.push(k.clone()) }
+    }
+    for dir in sh.get("PATH").split(":") {
+        if dir == "" { continue }
+        for n in list_dir(dir) ?? [] {
+            if n.starts_with(prefix) && !seen.contains(n) {
+                if is_executable_file(join_path_str(dir, n)) {
+                    let _ = seen.insert(n.clone())
+                    out.push(n.clone())
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Candidates for the word `word` in `text` (ending at the cursor).
+priv fn completions(sh: Shell, text: str, start: u64) -> Vec<str> needs { Sys } {
+    let word = sub(text, start, text.len())
+    // $variable
+    let dollar = word.rfind("$") ?? std.u64.MAX
+    if dollar != std.u64.MAX && !word.contains("/") {
+        let brace = dollar + 1 < word.len() && word.byte(dollar + 1) == '{'
+        let pfx = sub(word, dollar + if brace { 2 } else { 1 }, word.len())
+        let lead = sub(word, 0, dollar + if brace { 2 } else { 1 })
+        let out: Vec<str> = []
+        for n in sh.var_names() {
+            if n.starts_with(pfx) { out.push(lead.concat(n).concat(if brace { "}" } else { "" })) }
+        }
+        out.sort()
+        return out
+    }
+    // ~user
+    if word.starts_with("~") && !word.contains("/") {
+        let out: Vec<str> = []
+        let p = sub(word, 1, word.len())
+        if read_file("/etc/passwd") is .Ok(pw) {
+            for line in pw.split("\n") {
+                if line.starts_with("#") { continue }
+                let u = sub(line, 0, line.find(":") ?? 0)
+                if u != "" && u.starts_with(p) && !u.starts_with("_") { out.push("~".concat(u).concat("/")) }
+            }
+        }
+        if out.len() == 0 && "~".starts_with(word) { out.push("~/") }
+        out.sort()
+        return out
+    }
+    let cmd = command_word(text, start)
+    if in_command_position(text, start) {
+        if word.contains("/") { return file_matches(sh, word, false, true) }
+        let out = command_matches(sh, unescape_typed(word))
+        if sh.opt("autocd") {
+            for d in file_matches(sh, word, true, false) { out.push(d.clone()) }
+        }
+        return out
+    }
+    // options for setopt/unsetopt
+    if cmd == "setopt" || cmd == "unsetopt" {
+        let out: Vec<str> = []
+        for n in sh.option_names() {
+            if n.starts_with(word) { out.push(n.clone()) }
+        }
+        return out
+    }
+    if cmd == "unset" || cmd == "export" || cmd == "typeset" || cmd == "local" || cmd == "declare" || cmd == "readonly" {
+        let out: Vec<str> = []
+        for n in sh.var_names() {
+            if n.starts_with(word) { out.push(n.clone()) }
+        }
+        out.sort()
+        if out.len() > 0 { return out }
+    }
+    if cmd == "unfunction" || cmd == "functions" {
+        let out: Vec<str> = []
+        for k in sh.funcs.keys_view() { if k.starts_with(word) { out.push(k.clone()) } }
+        out.sort()
+        return out
+    }
+    if cmd == "unalias" {
+        let out: Vec<str> = []
+        for k in sh.aliases.keys_view() { if k.starts_with(word) { out.push(k.clone()) } }
+        out.sort()
+        return out
+    }
+    if cmd == "fg" || cmd == "bg" || cmd == "disown" || (cmd == "kill" && word.starts_with("%")) {
+        let out: Vec<str> = []
+        for j in sh.jobs { out.push("%${j.id}") }
+        return out
+    }
+    if cmd == "which" || cmd == "whence" || cmd == "type" || cmd == "where" || cmd == "man" || cmd == "command" || cmd == "builtin" {
+        return command_matches(sh, word)
+    }
+    let dirs_only = cmd == "cd" || cmd == "pushd" || cmd == "rmdir" || cmd == "chdir"
+    let out = file_matches(sh, word, dirs_only, false)
+    if dirs_only && out.len() == 0 && !word.contains("/") {
+        // cdpath entries
+        for d in sh.get_array("cdpath") {
+            for n in list_dir(d) ?? [] {
+                if n.starts_with(word) && is_dir(join_path_str(d, n)) { out.push(n.concat("/")) }
+            }
+        }
+    }
+    out
+}
+
+/// Print candidates in columns below the line.
+priv fn list_matches(mut z: Zle, sh: Shell, items: Vec<str>) needs { Sys } {
+    z.finish()
+    let cols = std.num.max(Sys.term_width(), 20).to_u64()
+    let names: Vec<str> = []
+    for it in items {
+        // show only the last path component, as zsh does
+        let t = it.clone()
+        let trimmed = if t.ends_with("/") { sub(t, 0, t.len() - 1) } else { t.clone() }
+        let k = trimmed.rfind("/") ?? std.u64.MAX
+        names.push(if k == std.u64.MAX { t } else { sub(t, k + 1, t.len()) })
+    }
+    let maxw: u64 = 0
+    for n in names { maxw = std.num.max(maxw, std.text.str_width(n)) }
+    let colw = maxw + 2
+    let ncols = std.num.max(cols / colw, 1)
+    let nrows = (names.len() + ncols - 1) / ncols
+    let lines = std.num.max(Sys.term_height(), 10).to_u64()
+    if nrows > lines - 2 {
+        fd_write(1, "bark: do you wish to see all ${names.len()} possibilities (${nrows} lines)? ")
+        let b = read_byte()
+        if b != 'y' && b != 'Y' {
+            fd_write(1, "\r\n")
+            return
+        }
+        fd_write(1, "\r\n")
+    }
+    let out = ""
+    for r in 0..nrows {
+        for c in 0..ncols {
+            let idx = c * nrows + r
+            if idx >= names.len() { continue }
+            let n = names[idx].clone()
+            out.push(n)
+            if c + 1 < ncols && (c + 1) * nrows + r < names.len() {
+                out.push(std.text.repeat(" ", colw - std.text.str_width(n)))
+            }
+        }
+        out.push("\r\n")
+    }
+    fd_write(1, out)
+    let _ = sh
+}
+
+priv fn Zle.replace_word(mut z: Zle, start: u64, end: u64, text: str) {
+    z.delete_range(start, end)
+    z.insert(text)
+}
+
+priv fn Zle.complete(mut z: Zle, mut sh: Shell) needs { Sys } {
+    if z.menu_active && z.last_tab && z.menu.len() > 0 {
+        // cycle through the menu
+        z.menu_idx = (z.menu_idx + 1) % z.menu.len()
+        let m = z.menu[z.menu_idx].clone()
+        let cur_end = z.menu_end
+        z.replace_word(z.menu_start, cur_end, m)
+        z.menu_end = z.cursor
+        return
+    }
+    let text = z.text_range(0, z.cursor)
+    let start_byte = word_start(text)
+    let start = chars_of(sub(text, 0, start_byte)).len()
+    let items = completions(sh, text, start_byte)
+    if items.len() == 0 {
+        fd_write(1, "\u{7}")
+        return
+    }
+    let escaped: Vec<str> = []
+    for it in items {
+        if it.starts_with("$") || it.starts_with("~") && !it.contains(" ") {
+            escaped.push(it.clone())
+        } else {
+            escaped.push(shell_escape_word(it))
+        }
+    }
+    let word = sub(text, start_byte, text.len())
+    if escaped.len() == 1 {
+        let m = escaped[0].clone()
+        let suffix = if m.ends_with("/") || m.ends_with("}") { "" } else { " " }
+        // keep a closing quote the user typed
+        z.replace_word(start, z.cursor, m.concat(suffix))
+        z.menu_active = false
+        return
+    }
+    let common = common_prefix(escaped)
+    if common.len() > word.len() {
+        z.replace_word(start, z.cursor, common)
+        z.menu_active = false
+        return
+    }
+    // ambiguous: list now, then cycle on the next TAB (AUTO_MENU)
+    list_matches(mut z, sh, items)
+    z.menu = escaped
+    z.menu_idx = std.u64.MAX
+    z.menu_start = start
+    z.menu_end = z.cursor
+    z.menu_active = sh.opt("automenu")
+    if z.menu_idx == std.u64.MAX { z.menu_idx = z.menu.len() - 1 }
+}
+
+// ---------- main loop ----------
+
+/// Read one line with editing.  `prompt` is the expanded prompt.
+pub fn zle_read_line(mut sh: Shell, prompt: PromptText) -> ZleResult needs { Sys } {
+    // print all but the last line of a multi-line prompt
+    let ptext = prompt.text.clone()
+    let nl = ptext.rfind("\n") ?? std.u64.MAX
+    let last = ptext.clone()
+    if nl != std.u64.MAX {
+        fd_write(1, sub(ptext, 0, nl + 1).replace("\n", "\r\n"))
+        last = sub(ptext, nl + 1, ptext.len())
+    }
+    let z = Zle {
+        buf: [], cursor: 0, prompt: last, pwidth: prompt.width, cur_row: 0,
+        hist_idx: sh.history.len(), saved_line: [],
+        menu: [], menu_idx: 0, menu_start: 0, menu_end: 0, menu_active: false, last_tab: false,
+        searching: false, search: "", search_idx: 0, search_fail: false,
+        last_arg_depth: 0, last_arg_len: 0, last_was_lastarg: false, status_line: "",
+    }
+    if Sys.raw_mode(1) < 0 {
+        return ZleResult.Eof
+    }
+    let _ = Sys.sigint_pending()
+    z.refresh()
+    let result = ZleResult.Eof
+    while true {
+        let c = read_byte()
+        if c == -2 {
+            z.refresh()
+            continue
+        }
+        if c < 0 {
+            if z.buf.len() > 0 {
+                let t = z.text()
+                z.finish()
+                result = ZleResult.Line(t)
+                break
+            }
+            z.finish()
+            result = ZleResult.Eof
+            break
+        }
+        let was_tab = z.last_tab
+        z.last_tab = false
+        let was_lastarg = z.last_was_lastarg
+        z.last_was_lastarg = false
+        if z.searching {
+            if c == 18 {
+                // ^R again: next older match
+                z.search_update(sh, z.search_idx, true)
+                z.refresh()
+                continue
+            }
+            if c == 127 || c == 8 {
+                if z.search.len() > 0 {
+                    let cs = chars_of(z.search)
+                    let t = ""
+                    for k in 0..cs.len() - 1 { t.push(cs[k]) }
+                    z.search = t
+                }
+                z.search_update(sh, sh.history.len(), false)
+                z.refresh()
+                continue
+            }
+            if c == 7 || c == 3 {
+                // abort: restore the original line
+                z.searching = false
+                z.buf = z.saved_line.clone()
+                z.cursor = z.buf.len()
+                z.status_line = ""
+                z.refresh()
+                continue
+            }
+            if c >= 32 && c != 127 {
+                let s = if c >= 128 { read_utf8(c) } else { std.text.from_scalar(c.to_u32()) }
+                z.search.push(s)
+                z.search_update(sh, if z.search_fail { 0 } else { std.num.min(z.search_idx + 1, sh.history.len()) }, false)
+                z.refresh()
+                continue
+            }
+            // any other key ends the search and is then handled normally
+            z.searching = false
+            z.status_line = ""
+            z.hist_idx = z.search_idx
+        }
+        if c == 13 || c == 10 {
+            let t = z.text()
+            z.finish()
+            result = ZleResult.Line(t)
+            break
+        }
+        if c == 3 {
+            z.status_line = ""
+            z.cursor = z.buf.len()
+            z.refresh()
+            fd_write(1, "\r\n")
+            result = ZleResult.Interrupted
+            break
+        }
+        if c == 4 {
+            if z.buf.len() == 0 {
+                if sh.opt("ignoreeof") {
+                    z.finish()
+                    fd_write(2, "bark: use 'exit' to exit.\n")
+                    z.refresh()
+                    continue
+                }
+                z.finish()
+                result = ZleResult.Eof
+                break
+            }
+            if z.cursor < z.buf.len() {
+                z.delete_range(z.cursor, z.cursor + 1)
+            } else {
+                // ^D at the end of a line lists completions
+                let text = z.text()
+                let items = completions(sh, text, word_start(text))
+                if items.len() > 0 { list_matches(mut z, sh, items) }
+            }
+        } else if c == 1 {
+            z.cursor = 0
+        } else if c == 5 {
+            z.cursor = z.buf.len()
+        } else if c == 2 {
+            if z.cursor > 0 { z.cursor -= 1 }
+        } else if c == 6 {
+            if z.cursor < z.buf.len() { z.cursor += 1 }
+        } else if c == 127 || c == 8 {
+            if z.cursor > 0 { z.delete_range(z.cursor - 1, z.cursor) }
+        } else if c == 11 {
+            z.kill(mut sh, z.cursor, z.buf.len())
+        } else if c == 21 {
+            z.kill(mut sh, 0, z.buf.len())
+        } else if c == 23 {
+            let a = z.word_left()
+            z.kill(mut sh, a, z.cursor)
+        } else if c == 25 {
+            z.insert(sh.kill_ring)
+        } else if c == 12 {
+            fd_write(1, "\u{1b}[H\u{1b}[2J")
+            if nl != std.u64.MAX { fd_write(1, sub(ptext, 0, nl + 1).replace("\n", "\r\n")) }
+            z.cur_row = 0
+        } else if c == 20 {
+            // transpose characters
+            if z.cursor > 0 && z.buf.len() >= 2 {
+                let p = if z.cursor == z.buf.len() { z.cursor - 1 } else { z.cursor }
+                let a = z.buf[p - 1].clone()
+                z.buf[p - 1] = z.buf[p].clone()
+                z.buf[p] = a
+                z.cursor = p + 1
+            }
+        } else if c == 16 {
+            z.history_step(sh, true)
+        } else if c == 14 {
+            z.history_step(sh, false)
+        } else if c == 18 {
+            z.searching = true
+            z.saved_line = z.buf.clone()
+            z.search = ""
+            z.search_idx = sh.history.len()
+            z.search_update(sh, sh.history.len(), false)
+        } else if c == 9 {
+            z.last_tab = was_tab
+            z.complete(mut sh)
+            z.last_tab = true
+        } else if c == 22 {
+            // ^V: insert the next key literally
+            let n = read_byte()
+            if n >= 0 { z.insert(std.text.from_scalar(n.to_u32())) }
+        } else if c == 26 || c == 7 || c == 15 || c == 17 || c == 19 || c == 24 || c == 28 || c == 29 || c == 30 || c == 31 {
+            // unbound
+        } else if c == 27 {
+            let n = read_byte()
+            if n == '[' || n == 'O' {
+                let seq = ""
+                let k = read_byte()
+                while k >= 0 && ((k >= '0' && k <= '9') || k == ';') {
+                    seq.push_byte(k.to_u8())
+                    k = read_byte()
+                }
+                if k == 'A' { z.history_step(sh, true) }
+                else if k == 'B' { z.history_step(sh, false) }
+                else if k == 'C' {
+                    if seq.contains(";") { z.cursor = z.word_right() } else if z.cursor < z.buf.len() { z.cursor += 1 }
+                }
+                else if k == 'D' {
+                    if seq.contains(";") { z.cursor = z.word_left() } else if z.cursor > 0 { z.cursor -= 1 }
+                }
+                else if k == 'H' { z.cursor = 0 }
+                else if k == 'F' { z.cursor = z.buf.len() }
+                else if k == 'Z' {
+                    // shift-tab: cycle backwards
+                    if z.menu_active && z.menu.len() > 0 {
+                        z.menu_idx = (z.menu_idx + z.menu.len() - 2) % z.menu.len()
+                        z.last_tab = true
+                        z.complete(mut sh)
+                        z.last_tab = true
+                    }
+                }
+                else if k == '~' {
+                    if seq == "3" { if z.cursor < z.buf.len() { z.delete_range(z.cursor, z.cursor + 1) } }
+                    else if seq == "1" || seq == "7" { z.cursor = 0 }
+                    else if seq == "4" || seq == "8" { z.cursor = z.buf.len() }
+                    else if seq == "200" {
+                        // bracketed paste: insert until ESC[201~
+                        let pasted = std.bytes.Bytes.new()
+                        while true {
+                            let p = read_byte()
+                            if p < 0 { break }
+                            if p == 27 {
+                                let rest = std.bytes.Bytes.new()
+                                for _ in 0..5 {
+                                    let q = read_byte()
+                                    if q >= 0 { rest.push_byte(q.to_u8()) }
+                                }
+                                if bytes_to_str(rest.view_of()) == "[201~" { break }
+                                pasted.push_byte(27)
+                                for kk in 0..rest.len() { pasted.push_byte(rest.view_of()[kk]) }
+                                continue
+                            }
+                            pasted.push_byte(if p == 13 { 10 } else { p.to_u8() })
+                        }
+                        z.insert(bytes_to_str(pasted.view_of()))
+                    }
+                }
+            } else if n == 'b' || n == 'B' {
+                z.cursor = z.word_left()
+            } else if n == 'f' || n == 'F' {
+                z.cursor = z.word_right()
+            } else if n == 'd' || n == 'D' {
+                let e = z.word_right()
+                z.kill(mut sh, z.cursor, e)
+            } else if n == 127 || n == 8 {
+                let a = z.word_left()
+                z.kill(mut sh, a, z.cursor)
+            } else if n == 'u' || n == 'U' || n == 'l' || n == 'L' || n == 'c' || n == 'C' {
+                let e = z.word_right()
+                let s = z.cursor
+                while s < e && !is_word_char(z.buf[s]) { s += 1 }
+                for k in s..e {
+                    let ch = z.buf[k].clone()
+                    let first = k == s
+                    z.buf[k] = if n == 'u' || n == 'U' || ((n == 'c' || n == 'C') && first) { std.text.upper(ch) } else { std.text.lower(ch) }
+                }
+                z.cursor = e
+            } else if n == '.' || n == '_' {
+                // insert-last-word, cycling back on repeats
+                let depth = if was_lastarg { z.last_arg_depth + 1 } else { 1 }
+                let hn = sh.history.len()
+                if depth <= hn {
+                    let words = hist_words(sh.history[hn - depth])
+                    if words.len() > 0 {
+                        if was_lastarg && z.last_arg_len <= z.cursor {
+                            z.delete_range(z.cursor - z.last_arg_len, z.cursor)
+                        }
+                        let w = words[words.len() - 1].clone()
+                        z.insert(w)
+                        z.last_arg_len = chars_of(w).len()
+                        z.last_arg_depth = depth
+                    }
+                }
+                z.last_was_lastarg = true
+            } else if n == '<' {
+                z.history_go(sh, 0)
+            } else if n == '>' {
+                z.history_go(sh, sh.history.len())
+            } else if n == 'q' || n == 'Q' {
+                // push-line: run nothing, clear the buffer
+                z.kill(mut sh, 0, z.buf.len())
+            } else if n == 13 {
+                z.insert("\n")
+            }
+        } else if c >= 32 {
+            let s = if c >= 128 { read_utf8(c) } else { std.text.from_scalar(c.to_u32()) }
+            z.insert(s)
+        }
+        if !z.last_tab && !(c == 27) { z.menu_active = z.menu_active && false }
+        z.refresh()
+    }
+    let _ = Sys.raw_mode(0)
+    result
+}
+
+/// Read a line without editing (non-terminal input), prompt to stderr.
+pub fn plain_read_line(prompt: str) -> ZleResult needs { Sys } {
+    if prompt != "" { fd_write(2, prompt) }
+    if read_line_fd(0) is .Some(l) { ZleResult.Line(l) } else { ZleResult.Eof }
+}

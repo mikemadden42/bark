@@ -1,0 +1,251 @@
+// cond.blood — conditional expressions for [[ ... ]] and test/[, after
+// zsh's Src/cond.c.
+//
+// In [[ ]] the words arrive raw: operands are expanded without splitting
+// or globbing, and the right side of = == != is a pattern.  For test/[ the
+// words are already expanded and = is plain string equality.
+namespace bark
+
+priv struct CondP {
+    toks: Vec<str>
+    pos: u64
+    raw: bool
+    err: str
+}
+
+priv fn CondP.peek(c: CondP) -> str {
+    if c.pos < c.toks.len() { c.toks[c.pos].clone() } else { "" }
+}
+
+priv fn CondP.at_end(c: CondP) -> bool { c.pos >= c.toks.len() }
+
+priv fn is_unary_op(t: str) -> bool {
+    match t {
+        "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-h" | "-k" | "-n" | "-o" | "-p" | "-r" | "-s" | "-t" | "-u" | "-v" | "-w" | "-x" | "-z" | "-L" | "-O" | "-G" | "-S" | "-N" => true,
+        _ => false,
+    }
+}
+
+priv fn is_binary_op(t: str) -> bool {
+    match t {
+        "=" | "==" | "!=" | "<" | ">" | "=~" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt" | "-ot" | "-ef" => true,
+        _ => false,
+    }
+}
+
+priv fn CondP.value(mut c: CondP, mut sh: Shell, t: str) -> str needs { Sys } {
+    if c.raw { expand_one(mut sh, t) } else { t.clone() }
+}
+
+priv fn cond_or(mut c: CondP, mut sh: Shell) -> bool needs { Sys } {
+    let v = cond_and(mut c, mut sh)
+    while c.peek() == "||" || (!c.raw && c.peek() == "-o" && c.pos + 1 < c.toks.len()) {
+        c.pos += 1
+        let r = cond_and(mut c, mut sh)
+        v = v || r
+    }
+    v
+}
+
+priv fn cond_and(mut c: CondP, mut sh: Shell) -> bool needs { Sys } {
+    let v = cond_not(mut c, mut sh)
+    while c.peek() == "&&" || (!c.raw && c.peek() == "-a" && c.pos + 1 < c.toks.len()) {
+        c.pos += 1
+        let r = cond_not(mut c, mut sh)
+        v = v && r
+    }
+    v
+}
+
+priv fn cond_not(mut c: CondP, mut sh: Shell) -> bool needs { Sys } {
+    if c.peek() == "!" && c.pos + 1 < c.toks.len() {
+        c.pos += 1
+        return !cond_not(mut c, mut sh)
+    }
+    cond_primary(mut c, mut sh)
+}
+
+priv fn file_test(mut sh: Shell, op: str, path: str) -> bool needs { Sys } {
+    if op == "-t" {
+        let fd = std.num.parse_i64(path) ?? -1
+        return fd >= 0 && Sys.isatty(fd.to_i32()) == 1
+    }
+    if op == "-h" || op == "-L" {
+        if stat_path(path, false) is .Some(s) { return s.is_link() }
+        return false
+    }
+    let st = stat_path(path, true)
+    let s = if st is .Some(x) { x } else { return false }
+    match op {
+        "-a" | "-e" => true,
+        "-b" => s.kind() == S_IFBLK,
+        "-c" => s.kind() == S_IFCHR,
+        "-d" => s.is_dir(),
+        "-f" => s.is_reg(),
+        "-g" => (s.mode & 1024) != 0,
+        "-k" => (s.mode & 512) != 0,
+        "-p" => s.kind() == S_IFIFO,
+        "-r" => Sys.access(path, 4) == 0,
+        "-w" => Sys.access(path, 2) == 0,
+        "-x" => Sys.access(path, 1) == 0,
+        "-s" => s.size > 0,
+        "-u" => (s.mode & 2048) != 0,
+        "-S" => s.kind() == S_IFSOCK,
+        "-O" => s.uid == Sys.geteuid().to_i64(),
+        "-G" => true,
+        "-N" => true,
+        _ => false,
+    }
+}
+
+priv fn cond_primary(mut c: CondP, mut sh: Shell) -> bool needs { Sys } {
+    if c.at_end() {
+        c.err = "condition expected"
+        return false
+    }
+    let t = c.peek()
+    if t == "(" {
+        c.pos += 1
+        let v = cond_or(mut c, mut sh)
+        if c.peek() != ")" {
+            c.err = "')' expected"
+        } else {
+            c.pos += 1
+        }
+        return v
+    }
+    // binary operator?
+    if c.pos + 2 <= c.toks.len() && c.pos + 1 < c.toks.len() && is_binary_op(c.toks[c.pos + 1]) && c.pos + 2 < c.toks.len() {
+        let op = c.toks[c.pos + 1].clone()
+        let lhs_raw = t.clone()
+        let rhs_raw = c.toks[c.pos + 2].clone()
+        c.pos += 3
+        let lhs = c.value(mut sh, lhs_raw)
+        if op == "=" || op == "==" || op == "!=" {
+            let m = if c.raw {
+                let pat = expand_pattern_word(mut sh, rhs_raw)
+                pattern_match(pat, lhs, sh.opt("extendedglob"))
+            } else {
+                lhs == rhs_raw
+            }
+            return if op == "!=" { !m } else { m }
+        }
+        if op == "=~" {
+            let re = c.value(mut sh, rhs_raw)
+            return regex_match(mut sh, lhs, re)
+        }
+        let rhs = c.value(mut sh, rhs_raw)
+        if op == "<" { return lhs.cmp(rhs) is .Less }
+        if op == ">" { return lhs.cmp(rhs) is .Greater }
+        if op == "-nt" || op == "-ot" {
+            let a = stat_path(lhs, true)
+            let b = stat_path(rhs, true)
+            let ma: i64 = if a is .Some(x) { x.mtime } else { -1 }
+            let mb: i64 = if b is .Some(x) { x.mtime } else { -1 }
+            if op == "-nt" { return ma > mb && a.is_some() && b.is_some() }
+            return ma < mb && a.is_some() && b.is_some()
+        }
+        if op == "-ef" {
+            let a = stat_path(lhs, true)
+            let b = stat_path(rhs, true)
+            if a is .Some(x) {
+                if b is .Some(y) { return x.ino == y.ino && x.dev == y.dev }
+            }
+            return false
+        }
+        let x = if c.raw { arith_eval(mut sh, lhs) } else { parse_test_int(mut sh, lhs) }
+        let y = if c.raw { arith_eval(mut sh, rhs) } else { parse_test_int(mut sh, rhs) }
+        return match op {
+            "-eq" => x == y,
+            "-ne" => x != y,
+            "-lt" => x < y,
+            "-le" => x <= y,
+            "-gt" => x > y,
+            _ => x >= y,
+        }
+    }
+    if is_unary_op(t) && c.pos + 1 < c.toks.len() {
+        let arg_raw = c.toks[c.pos + 1].clone()
+        c.pos += 2
+        let arg = c.value(mut sh, arg_raw)
+        return match t {
+            "-n" => arg.len() > 0,
+            "-z" => arg.len() == 0,
+            "-o" => sh.opt(opt_canon(arg)),
+            "-v" => sh.is_set(arg),
+            _ => file_test(mut sh, t, arg),
+        }
+    }
+    c.pos += 1
+    let v = c.value(mut sh, t)
+    v.len() > 0
+}
+
+priv fn parse_test_int(mut sh: Shell, s: str) -> i64 needs { Sys } {
+    let t = s.trim()
+    if parse_i64_opt(t) is .Some(v) { return v }
+    sh.error("integer expression expected: $s")
+    0
+}
+
+/// Evaluate [[ ... ]] words.  Returns 0 (true), 1 (false) or 2 (error).
+pub fn eval_cond(mut sh: Shell, words: Vec<str>) -> i32 needs { Sys } {
+    let c = CondP { toks: words.clone(), pos: 0, raw: true, err: "" }
+    let v = cond_or(mut c, mut sh)
+    if sh.errflag { return 2 }
+    if c.err == "" && !c.at_end() { c.err = "parse error in conditional expression" }
+    if c.err != "" {
+        sh.error(c.err)
+        return 2
+    }
+    if v { 0 } else { 1 }
+}
+
+/// Evaluate test/[ arguments (already expanded).
+pub fn eval_test(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let n = args.len()
+    if n == 0 { return 1 }
+    if n == 1 { return if args[0].len() > 0 { 0 } else { 1 } }
+    if n == 2 {
+        if args[0] == "!" { return if args[1].len() > 0 { 1 } else { 0 } }
+        if is_unary_op(args[0]) {
+            let c = CondP { toks: args.clone(), pos: 0, raw: false, err: "" }
+            let v = cond_primary(mut c, mut sh)
+            return if v { 0 } else { 1 }
+        }
+        sh.error("test: unknown condition: ${args[0]}")
+        return 2
+    }
+    if n == 3 && is_binary_op(args[1]) {
+        let c = CondP { toks: args.clone(), pos: 0, raw: false, err: "" }
+        let v = cond_primary(mut c, mut sh)
+        if c.err != "" { return 2 }
+        return if v { 0 } else { 1 }
+    }
+    let c = CondP { toks: args.clone(), pos: 0, raw: false, err: "" }
+    let v = cond_or(mut c, mut sh)
+    if c.err == "" && !c.at_end() { c.err = "too many arguments" }
+    if c.err != "" {
+        sh.error("test: ${c.err}")
+        return 2
+    }
+    if v { 0 } else { 1 }
+}
+
+/// [[ s =~ re ]]: an extended regular expression search (zsh sets
+/// $MATCH to the matched text when it can).
+pub fn regex_match(mut sh: Shell, s: str, re: str) -> bool needs { Sys } {
+    let m = try { regex.Matcher.compile(re, regex.CompileOptions {})? } catch {
+        regex.Refused { .. } => {
+            sh.error("failed to compile regex: $re")
+            return false
+        }
+    }
+    if regex.find(m, s) is .Some(sp) {
+        let _ = sh.set("MATCH", sub(s, sp.lo, sp.hi))
+        let _ = sh.set("MBEGIN", "${sp.lo + 1}")
+        let _ = sh.set("MEND", "${sp.hi}")
+        return true
+    }
+    false
+}

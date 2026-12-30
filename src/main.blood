@@ -1,0 +1,425 @@
+// main.blood — startup and the interactive loop, after zsh's Src/init.c
+// (zsh_main, parseargs, setupvals, run_init_scripts, loop) and
+// Src/signals.c.
+//
+// Startup files, in zsh's order with bark names:
+//   ~/.barkenv     always (unless -f)
+//   ~/.barkprofile login shells
+//   ~/.barkrc      interactive shells
+//   ~/.barklogin   login shells
+//   ~/.barklogout  when a login shell exits
+// $BDOTDIR, like $ZDOTDIR, overrides the directory.
+namespace bark
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        provide { Sys } {
+            let code = run(args)
+            Sys.exit(code)
+        }
+    }
+}
+
+priv fn usage() -> str {
+    "Usage: bark [<options>] [<argument> ...]\n\nSpecial options:\n  --help     show this message, then exit\n  --version  show bark version number, then exit\n  -b         end option processing, like --\n  -c         take first argument as a command to execute\n  -o OPTION  set an option by name (see below)\n\nNormal options are named.  An option may be turned on by\n`-o OPTION', `--OPTION', `+o no_OPTION' or `+-no-OPTION'.  An\noption may be turned off by `-o no_OPTION', `--no-OPTION',\n`+o OPTION' or `+-OPTION'.  Options are listed below only in\n`--OPTION' or `--no-OPTION' form.\n"
+}
+
+/// Import the environment and set bark's own parameters (zsh setupvals).
+priv fn setup_vars(mut sh: Shell) needs { Sys } {
+    for e in environ_entries() {
+        let eq = e.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX || eq == 0 { continue }
+        let name = sub(e, 0, eq)
+        if !is_ident(name) { continue }
+        sh.globals.insert(name, Var { value: .Scalar(sub(e, eq + 1, e.len())), export: true })
+    }
+    sh.pid = Sys.getpid()
+    sh.start_ms = now_ms()
+    sh.self_path = self_exe()
+    let defaults: Vec<(str, str)> = [
+        ("PS1", "%m%# "), ("PS2", "%_> "), ("PS3", "?# "), ("PS4", "+%N:%i> "),
+        ("IFS", " \t\n"), ("HISTSIZE", "1000"), ("SAVEHIST", "1000"),
+        ("OPTIND", "1"), ("LINES", ""), ("COLUMNS", ""),
+        ("PROMPT_EOL_MARK", "%B%S%#%s%b"),
+    ]
+    for d in defaults {
+        if !sh.globals.contains_str(d.0) && d.1 != "" { let _ = sh.set(d.0, d.1) }
+    }
+    if !sh.globals.contains_str("PATH") { sh.globals.insert("PATH", Var { value: .Scalar("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"), export: true }) }
+    if !sh.globals.contains_str("HOME") {
+        let h = user_home("") ?? "/"
+        sh.globals.insert("HOME", Var { value: .Scalar(h), export: true })
+    }
+    if !sh.globals.contains_str("USERNAME") { let _ = sh.set("USERNAME", user_name()) }
+    if !sh.globals.contains_str("HOST") { let _ = sh.set("HOST", hostname()) }
+    let lvl = parse_i64_opt(sh.get("SHLVL")) ?? 0
+    sh.globals.insert("SHLVL", Var { value: .Scalar("${lvl + 1}"), export: true })
+    // PWD: keep the inherited logical path if it names the same directory
+    let cwd = get_cwd()
+    let pwd = sh.get("PWD")
+    let same = pwd.starts_with("/") && (stat_path(pwd, true) is .Some(a)) && (stat_path(cwd, true) is .Some(b)) && a.ino == b.ino && a.dev == b.dev
+    if !same { pwd = cwd }
+    sh.globals.insert("PWD", Var { value: .Scalar(pwd), export: true })
+    if !sh.globals.contains_str("OLDPWD") { sh.globals.insert("OLDPWD", Var { value: .Scalar(sh.get("PWD")), export: true }) }
+    let _ = sh.set("BARK_VERSION", BARK_VERSION)
+    let _ = sh.set("BARK_NAME", "bark")
+    let _ = sh.set("MACHTYPE", machine_name())
+    let _ = sh.set("OSTYPE", if std.os.target() is .Linux { "linux-gnu" } else { "darwin" })
+    let _ = sh.set_array("fpath", [])
+    let _ = sh.set_array("cdpath", [])
+}
+
+priv fn dot_dir(sh: Shell) -> str needs { Sys } {
+    let d = sh.get("BDOTDIR")
+    if d != "" { d } else { sh.home() }
+}
+
+priv fn source_if_exists(mut sh: Shell, path: str) needs { Sys } {
+    if stat_path(path, true) is .Some(st) {
+        if st.is_reg() {
+            let _ = source_file(mut sh, path, [])
+            sh.errflag = false
+            sh.retflag = false
+        }
+    }
+}
+
+priv fn run_startup(mut sh: Shell, no_rcs: bool) needs { Sys } {
+    if no_rcs { return }
+    source_if_exists(mut sh, join_path_str(dot_dir(sh), ".barkenv"))
+    if sh.exiting { return }
+    if sh.login {
+        source_if_exists(mut sh, "/etc/barkprofile")
+        source_if_exists(mut sh, join_path_str(dot_dir(sh), ".barkprofile"))
+    }
+    if sh.interactive {
+        source_if_exists(mut sh, "/etc/barkrc")
+        source_if_exists(mut sh, join_path_str(dot_dir(sh), ".barkrc"))
+    }
+    if sh.login {
+        source_if_exists(mut sh, join_path_str(dot_dir(sh), ".barklogin"))
+    }
+}
+
+/// Take the terminal for an interactive shell with job control.
+priv fn init_job_control(mut sh: Shell) needs { Sys } {
+    sh.tty_fd = 0
+    if Sys.isatty(0) != 1 { return }
+    // wait until we are in the foreground
+    while true {
+        let fg = Sys.tcgetpgrp(0)
+        let me = Sys.getpgrp()
+        if fg < 0 || fg == me { break }
+        let _ = Sys.kill(0 - me, 21)
+    }
+    let pid = Sys.getpid()
+    let _ = Sys.setpgid(0, 0)
+    let _ = Sys.tcsetpgrp(0, pid)
+    sh.shell_pgid = pid
+    sh.job_control = true
+    let _ = sh.set_opt("monitor", true)
+}
+
+/// Parse command-line options.  Returns the index of the first operand,
+/// or an error message.
+priv struct Args {
+    command: Option<str>
+    read_stdin: bool
+    force_interactive: Option<bool>
+    no_rcs: bool
+    rest: Vec<str>
+    print_version: bool
+    print_help: bool
+    error: str
+}
+
+priv fn parse_args(mut sh: Shell, argv: Vec<str>) -> Args {
+    let a = Args { command: .None, read_stdin: false, force_interactive: .None, no_rcs: false, rest: [], print_version: false, print_help: false, error: "" }
+    let want_cmd = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let w = argv[i].clone()
+        if w == "--version" {
+            a.print_version = true
+            return a
+        }
+        if w == "--help" {
+            a.print_help = true
+            return a
+        }
+        if w == "--" || w == "-" || w == "-b" {
+            i += 1
+            break
+        }
+        if w.starts_with("--") {
+            let name = sub(w, 2, w.len())
+            if !sh.set_opt(name, true) {
+                a.error = "no such option: $name"
+                return a
+            }
+            i += 1
+            continue
+        }
+        if w.len() < 2 || !(w.starts_with("-") || w.starts_with("+")) { break }
+        let on = w.starts_with("-")
+        let k: u64 = 1
+        while k < w.len() {
+            let c = w.byte(k)
+            k += 1
+            if c == 'c' { want_cmd = true }
+            else if c == 's' { a.read_stdin = true }
+            else if c == 'i' { a.force_interactive = .Some(on) }
+            else if c == 'l' { sh.login = on }
+            else if c == 'f' && on { a.no_rcs = true }
+            else if c == 'o' {
+                i += 1
+                if i >= argv.len() {
+                    a.error = "string expected after -o"
+                    return a
+                }
+                if !sh.set_opt(argv[i], on) {
+                    a.error = "no such option: ${argv[i]}"
+                    return a
+                }
+            } else {
+                let opt = opt_for_letter(c)
+                if opt == "" {
+                    a.error = "bad option: -${std.text.from_scalar(c.to_u32())}"
+                    return a
+                }
+                let _ = sh.set_opt(opt, on)
+            }
+        }
+        i += 1
+    }
+    if want_cmd {
+        if i >= argv.len() {
+            a.error = "string expected after -c"
+            return a
+        }
+        a.command = .Some(argv[i].clone())
+        i += 1
+    }
+    for k in i..argv.len() { a.rest.push(argv[k].clone()) }
+    a
+}
+
+priv fn run(argv: Vec<str>) -> i32 needs { Sys } {
+    let sh = Shell.new()
+    let args = parse_args(mut sh, argv)
+    if args.print_version {
+        fd_write(1, "bark $BARK_VERSION (${if std.os.target() is .Linux { "linux" } else { "darwin" }})\n")
+        return 0
+    }
+    if args.print_help {
+        fd_write(1, usage())
+        return 0
+    }
+    if args.error != "" {
+        fd_write(2, "bark: ${args.error}\n")
+        return 1
+    }
+    setup_vars(mut sh)
+    let script: Option<str> = .None
+    if args.command is .Some(c) {
+        if args.rest.len() > 0 {
+            sh.arg0 = args.rest[0].clone()
+            sh.positional = args.rest.slice(1, args.rest.len())
+        }
+        script = .None
+        let _ = c
+    } else if !args.read_stdin && args.rest.len() > 0 {
+        script = .Some(args.rest[0].clone())
+        sh.arg0 = args.rest[0].clone()
+        sh.script_name = args.rest[0].clone()
+        sh.positional = args.rest.slice(1, args.rest.len())
+    } else {
+        sh.positional = args.rest.clone()
+    }
+    let tty = Sys.isatty(0) == 1 && Sys.isatty(2) == 1
+    sh.interactive = args.force_interactive ?? (args.command.is_none() && script.is_none() && tty)
+    let _ = sh.set_opt("interactive", sh.interactive)
+    let _ = sh.set_opt("login", sh.login)
+    Sys.init_signals(if sh.interactive { 1 } else { 0 })
+    if sh.interactive {
+        sh.script_name = "bark"
+        if !sh.globals.contains_str("HISTFILE") { let _ = sh.set("HISTFILE", join_path_str(sh.home(), ".bark_history")) }
+        init_job_control(mut sh)
+    }
+    run_startup(mut sh, args.no_rcs)
+    if sh.exiting { return finish(mut sh) }
+    if args.command is .Some(c) {
+        sh.script_name = sh.arg0.clone()
+        let _ = run_string(mut sh, c, "bark")
+        return finish(mut sh)
+    }
+    if script is .Some(path) {
+        let text = match read_file(path) {
+            .Ok(t) => t,
+            .Err(e) => {
+                fd_write(2, "bark: can't open input file: $path\n")
+                return if e == ENOENT { 127 } else { 126 }
+            }
+        }
+        let body = if text.starts_with("#!") { sub(text, text.find("\n") ?? text.len(), text.len()) } else { text }
+        let _ = run_string(mut sh, body, path)
+        return finish(mut sh)
+    }
+    if sh.interactive {
+        load_history(mut sh)
+        repl(mut sh)
+        save_history(sh)
+        if sh.login { source_if_exists(mut sh, join_path_str(dot_dir(sh), ".barklogout")) }
+        return finish(mut sh)
+    }
+    // commands from standard input
+    let text = bytes_to_str(read_all_fd(0).view_of())
+    let _ = run_string(mut sh, text, "bark")
+    finish(mut sh)
+}
+
+priv fn finish(mut sh: Shell) -> i32 needs { Sys } {
+    run_exit_trap(mut sh)
+    if sh.exiting { sh.exit_code } else { sh.status }
+}
+
+/// The status line printed for PRINT_EXIT_VALUE.
+priv fn report_status(sh: Shell) needs { Sys } {
+    if sh.opt("printexitvalue") && sh.status != 0 {
+        fd_write(2, "bark: exit ${sh.status}\n")
+    }
+}
+
+/// Whether text is an incomplete command (needs a PS2 continuation).
+priv fn incomplete(text: str, aliases: Map<str, str>) -> Option<str> {
+    let r = try parse_all(text, aliases)
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => if e.incomplete { .Some(e.msg) } else { .None },
+    }
+}
+
+/// The construct name zsh shows for %_ in PS2 ("for", "dquote", ...).
+priv fn ps2_context(msg: str, text: str) -> str {
+    let first = text.trim().split(" ")[0].clone()
+    if msg.contains("dquote") { return "dquote" }
+    if msg.contains("quote") { return "quote" }
+    if msg.contains("bquote") { return "bquote" }
+    if msg.contains("braceparam") { return "braceparam" }
+    if msg.contains("here-document") { return "heredoc" }
+    if msg.contains("paren") { return if text.contains("$$(") { "cmdsubst" } else { "subsh" } }
+    if msg.contains("`done'") || msg.contains("`do'") {
+        return if first == "while" || first == "until" || first == "select" || first == "repeat" { first } else { "for" }
+    }
+    if msg.contains("`fi'") { return if text.contains("then") { "then" } else { "if" } }
+    if msg.contains("`esac'") || msg.contains("case") { return "case" }
+    if msg.contains("`end'") { return "foreach" }
+    if msg.contains("`}'") { return "cursh" }
+    if msg.contains("`]]'") { return "cond" }
+    ""
+}
+
+/// zsh's PROMPT_SP: if the last output did not end in a newline, mark it.
+priv fn prompt_sp(mut sh: Shell) needs { Sys } {
+    let cols = std.num.max(Sys.term_width(), 1).to_u64()
+    let mark = expand_prompt(mut sh, sh.get("PROMPT_EOL_MARK"))
+    let pad = if cols > mark.width + 1 { cols - mark.width - 1 } else { 0 }
+    fd_write(2, "${mark.text}${std.text.repeat(" ", pad)} \r\u{1b}[K")
+}
+
+priv fn repl(mut sh: Shell) needs { Sys } {
+    let use_zle = Sys.isatty(0) == 1 && sh.get("TERM") != "dumb"
+    if use_zle { fd_write(1, "\u{1b}[?2004h") }
+    let eof_count: u64 = 0
+    while true {
+        sh.notify_jobs(true)
+        run_pending_traps(mut sh)
+        run_hook(mut sh, "precmd")
+        sh.errflag = false
+        sh.breaks = 0
+        sh.contflag = false
+        sh.retflag = false
+        if use_zle { prompt_sp(mut sh) }
+        // read a complete command, with PS2 continuation lines
+        let text = ""
+        let first = true
+        let interrupted = false
+        let at_eof = false
+        while true {
+            let ps = if first { sh.get("PS1") } else {
+                let p2 = sh.get("PS2")
+                let what = ps2_context(incomplete(text, sh.aliases) ?? "", text)
+                p2.replace("%_", what)
+            }
+            let prompt = expand_prompt(mut sh, ps)
+            let r = if use_zle { zle_read_line(mut sh, prompt) } else { plain_read_line(prompt.text) }
+            match r {
+                .Line(l) => {
+                    if !first { text.push("\n") }
+                    text.push(l)
+                    first = false
+                    if incomplete(text, sh.aliases).is_none() { break }
+                }
+                .Interrupted => {
+                    interrupted = true
+                    sh.status = 130
+                    break
+                }
+                .Eof => {
+                    at_eof = true
+                    break
+                }
+            }
+        }
+        if interrupted { continue }
+        if at_eof && text == "" {
+            let stopped = false
+            for j in sh.jobs { if j.state == JobState.Stopped { stopped = true } }
+            if stopped && eof_count == 0 && sh.opt("checkjobs") {
+                fd_write(2, "bark: you have suspended jobs.\n")
+                eof_count += 1
+                continue
+            }
+            break
+        }
+        eof_count = 0
+        if text.trim() == "" { continue }
+        // history expansion
+        if sh.opt("banghist") {
+            match bang_expand(sh, text) {
+                .Ok((t, changed)) => {
+                    if changed {
+                        fd_write(2, t.concat("\n"))
+                        text = t
+                    }
+                }
+                .Err(e) => {
+                    sh.error(e.msg)
+                    sh.status = 1
+                    continue
+                }
+            }
+        }
+        sh.add_history(text)
+        if sh.funcs.contains_str("preexec") {
+            let _ = call_function(mut sh, "preexec", ["preexec", text.clone(), text.clone()])
+        }
+        if sh.opt("verbose") { fd_write(2, text.concat("\n")) }
+        let _ = Sys.sigint_pending()
+        let _ = run_string(mut sh, text, "")
+        report_status(sh)
+        if sh.exiting { break }
+        if at_eof { break }
+    }
+    if use_zle { fd_write(1, "\u{1b}[?2004l") }
+    // a login shell's HUP of running jobs
+    if sh.opt("hup") {
+        for j in sh.jobs {
+            if j.pgid > 0 {
+                let _ = Sys.kill(0 - j.pgid, 1)
+                if j.state == JobState.Stopped { let _ = Sys.kill(0 - j.pgid, sig_cont()) }
+            }
+        }
+    }
+}

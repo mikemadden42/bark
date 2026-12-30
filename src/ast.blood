@@ -1,0 +1,84 @@
+// ast.blood — the parsed form of a bark program.
+//
+// zsh compiles to a flat "wordcode" (Src/parse.c, zsh.h WC_*).  bark keeps a
+// tree with the same node kinds: WC_LIST -> List, WC_SUBLIST -> Sublist,
+// WC_PIPE -> Pipeline, WC_SIMPLE/WC_SUBSH/WC_CURSH/WC_IF/... -> Cmd.
+// Words are kept as raw source text (quotes and all) and expanded when the
+// command runs, as zsh does with its tokenised strings.
+namespace bark
+
+@derive(Copy, Eq)
+pub enum RedirOp {
+    In          // <
+    Out         // >
+    Clobber     // >| or >!
+    Append      // >>
+    AppendClobber // >>| or >>!
+    ReadWrite   // <>
+    DupIn       // <&
+    DupOut      // >&
+    HereDoc     // << and <<-
+    HereStr     // <<<
+    OutErr      // &> and >&word
+    AppendErr   // &>>
+}
+
+pub struct Redir {
+    pub fd: i32            // -1 means the operator's default
+    pub op: RedirOp
+    pub target: str        // raw word; for here-documents the delimiter
+    pub body: str          // here-document text
+    pub expand: bool       // here-document body undergoes expansion
+}
+
+pub struct Assign {
+    pub name: str
+    pub index: str         // raw subscript for name[index]=value, else ""
+    pub value: str         // raw word
+    pub array: bool        // name=(elems)
+    pub elems: Vec<str>
+    pub append: bool       // +=
+}
+
+pub struct CaseItem {
+    pub pats: Vec<str>
+    pub body: Vec<Sublist>
+    pub term: u8           // 0 ";;", 1 ";&", 2 ";|"
+}
+
+pub enum Cmd {
+    Simple { assigns: Vec<Assign>, words: Vec<str>, redirs: Vec<Redir>, line: u64 }
+    Subshell { body: Vec<Sublist>, redirs: Vec<Redir> }
+    Group { body: Vec<Sublist>, redirs: Vec<Redir> }
+    If { conds: Vec<Vec<Sublist>>, thens: Vec<Vec<Sublist>>, otherwise: Vec<Sublist>, redirs: Vec<Redir> }
+    While { cond: Vec<Sublist>, body: Vec<Sublist>, until: bool, redirs: Vec<Redir> }
+    For { var: str, words: Vec<str>, has_in: bool, body: Vec<Sublist>, redirs: Vec<Redir> }
+    ArithFor { init: str, cond: str, step: str, body: Vec<Sublist>, redirs: Vec<Redir> }
+    Select { var: str, words: Vec<str>, has_in: bool, body: Vec<Sublist>, redirs: Vec<Redir> }
+    Repeat { count: str, body: Vec<Sublist>, redirs: Vec<Redir> }
+    Case { word: str, items: Vec<CaseItem>, redirs: Vec<Redir> }
+    FuncDef { names: Vec<str>, body: Vec<Sublist>, text: str, anon: bool, args: Vec<str>, redirs: Vec<Redir> }
+    Cond { words: Vec<str>, line: u64 }
+    Arith { expr: str, line: u64 }
+}
+
+pub struct Pipeline {
+    pub cmds: Vec<Cmd>
+    pub negate: bool
+    pub timed: bool
+    pub err_pipes: Vec<bool>   // |& after cmds[i]
+}
+
+pub struct Sublist {
+    pub pipes: Vec<Pipeline>
+    pub ops: Vec<u8>           // between pipes: '&' for &&, '|' for ||
+    pub bg: bool
+    pub disown: bool
+    pub text: str              // source text, for job listings
+}
+
+/// A list holding just `cmd`.
+pub fn list_of(move cmd: Cmd, text: str) -> Vec<Sublist> {
+    let pipe = Pipeline { cmds: [cmd], negate: false, timed: false, err_pipes: [false] }
+    [Sublist { pipes: [pipe], ops: [], bg: false, disown: false, text: text.clone() }]
+}

@@ -1,0 +1,2169 @@
+// builtin.blood — builtin commands, after zsh's Src/builtin.c (and the
+// job, history and option builtins from jobs.c, hist.c and options.c).
+namespace bark
+
+const BUILTINS: [str; 78] = [
+    ".", ":", "[", "alias", "autoload", "bg", "bindkey", "break", "builtin", "bye",
+    "cd", "chdir", "command", "compdef", "compinit", "continue", "declare", "dirs", "disable", "disown",
+    "echo", "emulate", "enable", "eval", "exec", "exit", "export", "false", "fc", "fg",
+    "float", "functions", "getopts", "hash", "history", "integer", "jobs", "kill", "let", "limit",
+    "local", "logout", "noglob", "popd", "print", "printf", "pushd", "pwd", "r", "read",
+    "readonly", "rehash", "return", "set", "setopt", "shift", "source", "suspend", "test", "times",
+    "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unfunction", "unhash", "unset",
+    "unsetopt", "wait", "whence", "where", "which", "zle", "zmodload", "zstyle",
+]
+
+const RESERVED: [str; 25] = [
+    "do", "done", "esac", "then", "elif", "else", "fi", "for", "case", "if", "while", "function",
+    "repeat", "time", "until", "select", "coproc", "nocorrect", "foreach", "end", "!", "[[", "{", "}", "declare",
+]
+
+pub fn is_builtin(name: str) -> bool {
+    for b in BUILTINS {
+        if b == name { return true }
+    }
+    false
+}
+
+pub fn is_reserved(name: str) -> bool {
+    for r in RESERVED {
+        if r == name && name != "declare" { return true }
+    }
+    false
+}
+
+pub fn builtin_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for b in BUILTINS { out.push(b.clone()) }
+    out
+}
+
+pub fn reserved_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for r in RESERVED { if r != "declare" { out.push(r.clone()) } }
+    out
+}
+
+/// Builtins whose NAME=value arguments get assignment semantics.
+pub fn is_decl_builtin(name: str) -> bool {
+    name == "typeset" || name == "declare" || name == "local" || name == "export" || name == "readonly" || name == "integer" || name == "float"
+}
+
+priv fn out(s: str) needs { Sys } { fd_write(1, s) }
+
+priv fn berr(mut sh: Shell, name: str, msg: str) needs { Sys } {
+    sh.error("$name: $msg")
+}
+
+pub fn run_builtin(mut sh: Shell, name: str, argv: Vec<str>) -> i32 needs { Sys } {
+    let args: Vec<str> = []
+    for k in 1..argv.len() { args.push(argv[k].clone()) }
+    match name {
+        ":" | "true" => 0,
+        "false" => 1,
+        "echo" => bi_echo(mut sh, args),
+        "print" => bi_print(mut sh, args),
+        "printf" => bi_printf(mut sh, args),
+        "cd" | "chdir" => bi_cd(mut sh, name, args),
+        "pwd" => bi_pwd(mut sh, args),
+        "pushd" => bi_pushd(mut sh, args),
+        "popd" => bi_popd(mut sh, args),
+        "dirs" => bi_dirs(mut sh, args),
+        "typeset" | "declare" | "local" | "export" | "readonly" | "integer" | "float" => bi_typeset(mut sh, name, args),
+        "unset" => bi_unset(mut sh, args),
+        "set" => bi_set(mut sh, args),
+        "setopt" => bi_setopt(mut sh, args, true),
+        "unsetopt" => bi_setopt(mut sh, args, false),
+        "shift" => bi_shift(mut sh, args),
+        "exit" | "bye" | "logout" => bi_exit(mut sh, args),
+        "return" => bi_return(mut sh, args),
+        "break" | "continue" => bi_break(mut sh, name, args),
+        "source" | "." => bi_source(mut sh, name, args),
+        "eval" => {
+            if args.len() == 0 { return 0 }
+            run_string(mut sh, std.text.join(args, " "), "(eval)")
+        }
+        "alias" => bi_alias(mut sh, args),
+        "unalias" => bi_unalias(mut sh, args),
+        "read" => bi_read(mut sh, args),
+        "test" => eval_test(mut sh, args),
+        "[" => {
+            if args.len() == 0 || args[args.len() - 1] != "]" {
+                berr(mut sh, "[", "']' expected")
+                return 2
+            }
+            let a = args.clone()
+            a.truncate(a.len() - 1)
+            eval_test(mut sh, a)
+        }
+        "type" => bi_whence(mut sh, "type", args, "v"),
+        "whence" => bi_whence(mut sh, "whence", args, ""),
+        "which" => bi_whence(mut sh, "which", args, "c"),
+        "where" => bi_whence(mut sh, "where", args, "ca"),
+        "command" => bi_command(mut sh, args),
+        "builtin" => {
+            if args.len() == 0 { return 0 }
+            if !is_builtin(args[0]) {
+                berr(mut sh, "builtin", "no such builtin: ${args[0]}")
+                return 1
+            }
+            run_builtin(mut sh, args[0], args)
+        }
+        "history" => bi_history(mut sh, args),
+        "fc" => bi_fc(mut sh, args),
+        "r" => bi_r(mut sh, args),
+        "jobs" => bi_jobs(mut sh, args),
+        "fg" | "bg" => bi_fgbg(mut sh, name, args),
+        "wait" => bi_wait(mut sh, args),
+        "kill" => bi_kill(mut sh, args),
+        "disown" => bi_disown(mut sh, args),
+        "umask" => bi_umask(mut sh, args),
+        "hash" => bi_hash(mut sh, args),
+        "rehash" => {
+            sh.cmd_hash = Map.new()
+            0
+        }
+        "unhash" => {
+            for a in args { let _ = sh.cmd_hash.shift_remove(a) }
+            0
+        }
+        "functions" => bi_functions(mut sh, args),
+        "unfunction" => {
+            for a in args { if !a.starts_with("-") { let _ = sh.funcs.shift_remove(a) } }
+            0
+        }
+        "emulate" => {
+            if args.contains("-L") { sh.opts.insert("localoptions", true) }
+            0
+        }
+        "autoload" => bi_autoload(mut sh, args),
+        "trap" => bi_trap(mut sh, args),
+        "let" => {
+            let v: i64 = 0
+            for a in args { v = arith_eval(mut sh, a) }
+            if sh.errflag { 2 } else if v != 0 { 0 } else { 1 }
+        }
+        "getopts" => bi_getopts(mut sh, args),
+        "times" => {
+            let t: [i64; 2] = [0, 0]
+            Sys.child_times(mut t)
+            out("0m0.00s 0m0.00s\n${t[0] / 60000000}m${fmt_sec2(t[0])}s ${t[1] / 60000000}m${fmt_sec2(t[1])}s\n")
+            0
+        }
+        "ulimit" | "limit" => {
+            out("unlimited\n")
+            0
+        }
+        "suspend" => {
+            let _ = Sys.kill(Sys.getpid(), sig_tstp())
+            0
+        }
+        "noglob" | "exec" => 0,
+        "bindkey" | "zmodload" | "compinit" | "compdef" | "zstyle" | "zle" | "enable" | "disable" => 0,
+        _ => {
+            berr(mut sh, name, "not implemented")
+            1
+        }
+    }
+}
+
+priv fn fmt_sec2(us: i64) -> str {
+    let s = (us % 60000000) / 1000000
+    let h = (us % 1000000) / 10000
+    if h < 10 { "$s.0$h" } else { "$s.$h" }
+}
+
+// ---------- echo, print, printf ----------
+
+priv fn bi_echo(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let newline = true
+    let escapes = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.len() < 2 || !a.starts_with("-") { break }
+        let ok = true
+        for k in 1..a.len() {
+            let c = a.byte(k)
+            if c != 'n' && c != 'e' && c != 'E' { ok = false }
+        }
+        if !ok { break }
+        for k in 1..a.len() {
+            let c = a.byte(k)
+            if c == 'n' { newline = false }
+            if c == 'e' { escapes = true }
+            if c == 'E' { escapes = false }
+        }
+        i += 1
+    }
+    let parts: Vec<str> = []
+    for k in i..args.len() { parts.push(args[k].clone()) }
+    let text = std.text.join(parts, " ")
+    if escapes {
+        let (t, stop) = decode_escapes(text, true)
+        text = t
+        if stop { newline = false }
+    }
+    if newline { text.push("\n") }
+    out(text)
+    0
+}
+
+priv fn bi_print(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let newline = true
+    let raw = false
+    let lines = false
+    let nul = false
+    let prompt = false
+    let to_hist = false
+    let fd: i32 = 1
+    let fmt: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" || a == "-" {
+            i += 1
+            break
+        }
+        if a.len() < 2 || !a.starts_with("-") { break }
+        let bad = false
+        let k: u64 = 1
+        while k < a.len() {
+            let c = a.byte(k)
+            if c == 'n' { newline = false }
+            else if c == 'r' || c == 'R' { raw = true }
+            else if c == 'l' { lines = true }
+            else if c == 'N' { nul = true }
+            else if c == 'P' { prompt = true }
+            else if c == 'e' { raw = false }
+            else if c == 'E' { raw = true }
+            else if c == 's' { to_hist = true }
+            else if c == 'c' || c == 'C' || c == 'o' || c == 'O' || c == 'i' || c == 'a' || c == 'D' { }
+            else if c == 'u' {
+                let rest = sub(a, k + 1, a.len())
+                if rest.len() > 0 {
+                    fd = (std.num.parse_i64(rest) ?? 1).to_i32()
+                } else if i + 1 < args.len() {
+                    i += 1
+                    fd = (std.num.parse_i64(args[i]) ?? 1).to_i32()
+                }
+                k = a.len()
+                continue
+            }
+            else if c == 'f' {
+                if i + 1 < args.len() {
+                    i += 1
+                    fmt = .Some(args[i].clone())
+                }
+            }
+            else { bad = true }
+            k += 1
+        }
+        if bad { break }
+        i += 1
+    }
+    let items: Vec<str> = []
+    for k in i..args.len() { items.push(args[k].clone()) }
+    if fmt is .Some(f) {
+        let (text, st) = format_printf(mut sh, f, items)
+        fd_write(fd, text)
+        return st
+    }
+    let stop = false
+    let processed: Vec<str> = []
+    for it in items {
+        let t = it.clone()
+        if !raw {
+            let (d, s) = decode_escapes(t, true)
+            t = d
+            if s { stop = true }
+        }
+        if prompt { t = expand_prompt(mut sh, t).text }
+        processed.push(t)
+        if stop { break }
+    }
+    if to_hist {
+        sh.add_history(std.text.join(processed, " "))
+        return 0
+    }
+    let sep = if nul { "\u{0}" } else if lines { "\n" } else { " " }
+    let text = std.text.join(processed, sep)
+    if stop { newline = false }
+    if newline { text.push(if nul { "\u{0}" } else { "\n" }) }
+    fd_write(fd, text)
+    0
+}
+
+priv fn bi_printf(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let a = args.clone()
+    let var = ""
+    if a.len() >= 2 && a[0] == "-v" {
+        var = a[1].clone()
+        a = a.slice(2, a.len())
+    }
+    if a.len() > 0 && a[0] == "--" { a = a.slice(1, a.len()) }
+    if a.len() == 0 {
+        berr(mut sh, "printf", "not enough arguments")
+        return 1
+    }
+    let f = a[0].clone()
+    let rest = a.slice(1, a.len())
+    let (text, st) = format_printf(mut sh, f, rest)
+    if var != "" {
+        let _ = sh.set(var, text)
+    } else {
+        out(text)
+    }
+    st
+}
+
+priv fn pow10(n: u64) -> f64 {
+    let r: f64 = 1.0
+    for _ in 0..n { r = r * 10.0 }
+    r
+}
+
+/// Fixed-point formatting with `prec` digits after the point.
+pub fn fmt_fixed(f: f64, prec: u64) -> str {
+    if f != f { return "nan" }
+    let neg = f < 0.0
+    let a = if neg { 0.0 - f } else { f }
+    if a > 9.0e18 { return if neg { "-inf" } else { "inf" } }
+    let scale = pow10(prec)
+    let v = (a * scale + 0.5).to_u64()
+    let s = scale.to_u64()
+    let ip = v / s
+    let fp = v % s
+    let out = if neg && v > 0 { "-" } else { "" }
+    out.push("$ip")
+    if prec > 0 {
+        out.push(".")
+        let digits = "$fp"
+        let pad = prec - std.num.min(digits.len(), prec)
+        for _ in 0..pad { out.push("0") }
+        out.push(digits)
+    }
+    out
+}
+
+priv fn fmt_exp(f: f64, prec: u64, upper: bool) -> str {
+    if f == 0.0 { return fmt_fixed(0.0, prec).concat(if upper { "E+00" } else { "e+00" }) }
+    let neg = f < 0.0
+    let a = if neg { 0.0 - f } else { f }
+    let e: i64 = 0
+    while a >= 10.0 {
+        a = a / 10.0
+        e += 1
+    }
+    while a < 1.0 {
+        a = a * 10.0
+        e -= 1
+    }
+    let m = fmt_fixed(a, prec)
+    if m.starts_with("10") {
+        m = fmt_fixed(a / 10.0, prec)
+        e += 1
+    }
+    let es = if e < 0 { 0 - e } else { e }
+    let out = if neg { "-" } else { "" }
+    out.push(m)
+    out.push(if upper { "E" } else { "e" })
+    out.push(if e < 0 { "-" } else { "+" })
+    if es < 10 { out.push("0") }
+    out.push("$es")
+    out
+}
+
+/// A numeric printf argument: integer, 'c character code, or arithmetic.
+priv fn printf_int(mut sh: Shell, a: str) -> i64 needs { Sys } {
+    if a.starts_with("'") || a.starts_with("\"") {
+        if a.len() > 1 { return std.text.scalar_at(a, 1).to_i64() }
+        return 0
+    }
+    if a == "" { return 0 }
+    if parse_i64_opt(a.trim()) is .Some(v) { return v }
+    arith_eval(mut sh, a)
+}
+
+priv fn printf_float(mut sh: Shell, a: str) -> f64 needs { Sys } {
+    if (try std.num.parse_f64(a.trim())) is .Ok(v) { return v }
+    arith_num(mut sh, a).to_f64()
+}
+
+priv fn pad(s: str, width: u64, left: bool, zero: bool) -> str {
+    let w = s.char_count()
+    if w >= width { return s.clone() }
+    let fill = width - w
+    if left { return s.concat(std.text.repeat(" ", fill)) }
+    if zero {
+        if s.starts_with("-") || s.starts_with("+") {
+            return sub(s, 0, 1).concat(std.text.repeat("0", fill)).concat(sub(s, 1, s.len()))
+        }
+        return std.text.repeat("0", fill).concat(s)
+    }
+    std.text.repeat(" ", fill).concat(s)
+}
+
+priv fn to_base(v: u64, base: u64, upper: bool) -> str {
+    if v == 0 { return "0" }
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let rev = std.bytes.Bytes.new()
+    let x = v
+    while x > 0 {
+        rev.push_byte(digits.byte(x % base))
+        x = x / base
+    }
+    let out = std.bytes.Bytes.new()
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev.view_of()[i])
+    }
+    bytes_to_str(out.view_of())
+}
+
+/// printf formatting; the format is reused while arguments remain.
+pub fn format_printf(mut sh: Shell, fmt: str, args: Vec<str>) -> (str, i32) needs { Sys } {
+    let result = ""
+    let ai: u64 = 0
+    let status: i32 = 0
+    while true {
+        let used_any = false
+        let i: u64 = 0
+        let stop = false
+        while i < fmt.len() {
+            let c = fmt.byte(i)
+            if c == '\\' {
+                let j = i + 1
+                if j < fmt.len() && fmt.byte(j) >= '0' && fmt.byte(j) <= '7' {
+                    let k = j
+                    while k < fmt.len() && k < j + 3 && fmt.byte(k) >= '0' && fmt.byte(k) <= '7' { k += 1 }
+                    let (d, _) = decode_escapes("\\0".concat(sub(fmt, j, k)), true)
+                    result.push(d)
+                    i = k
+                    continue
+                }
+                let (d, s) = decode_escapes(sub(fmt, i, std.num.min(i + 2, fmt.len())), true)
+                if s {
+                    stop = true
+                    break
+                }
+                result.push(d)
+                i += 2
+                continue
+            }
+            if c != '%' {
+                let w = std.num.max(1, std.text.scalar_len(c))
+                result.push(sub(fmt, i, std.num.min(i + w, fmt.len())))
+                i += w
+                continue
+            }
+            i += 1
+            if i >= fmt.len() { break }
+            if fmt.byte(i) == '%' {
+                result.push("%")
+                i += 1
+                continue
+            }
+            let left = false
+            let zero = false
+            let plus = false
+            let space = false
+            let alt = false
+            while i < fmt.len() && (fmt.byte(i) == '-' || fmt.byte(i) == '0' || fmt.byte(i) == '+' || fmt.byte(i) == ' ' || fmt.byte(i) == '#') {
+                let f = fmt.byte(i)
+                if f == '-' { left = true }
+                if f == '0' { zero = true }
+                if f == '+' { plus = true }
+                if f == ' ' { space = true }
+                if f == '#' { alt = true }
+                i += 1
+            }
+            let width: u64 = 0
+            if i < fmt.len() && fmt.byte(i) == '*' {
+                let wv = if ai < args.len() { printf_int(mut sh, args[ai]) } else { 0 }
+                ai += 1
+                used_any = true
+                if wv < 0 {
+                    left = true
+                    width = (0 - wv).to_u64()
+                } else {
+                    width = wv.to_u64()
+                }
+                i += 1
+            } else {
+                while i < fmt.len() && std.text.is_ascii_digit(fmt.byte(i)) {
+                    width = width * 10 + (fmt.byte(i) - '0').to_u64()
+                    i += 1
+                }
+            }
+            let has_prec = false
+            let prec: u64 = 0
+            if i < fmt.len() && fmt.byte(i) == '.' {
+                has_prec = true
+                i += 1
+                if i < fmt.len() && fmt.byte(i) == '*' {
+                    let pv = if ai < args.len() { printf_int(mut sh, args[ai]) } else { 0 }
+                    ai += 1
+                    prec = if pv < 0 { 0 } else { pv.to_u64() }
+                    i += 1
+                } else {
+                    while i < fmt.len() && std.text.is_ascii_digit(fmt.byte(i)) {
+                        prec = prec * 10 + (fmt.byte(i) - '0').to_u64()
+                        i += 1
+                    }
+                }
+            }
+            while i < fmt.len() && (fmt.byte(i) == 'l' || fmt.byte(i) == 'h' || fmt.byte(i) == 'q' || fmt.byte(i) == 'j' || fmt.byte(i) == 'z' || fmt.byte(i) == 't' || fmt.byte(i) == 'L') { i += 1 }
+            if i >= fmt.len() { break }
+            let conv = fmt.byte(i)
+            i += 1
+            let arg = if ai < args.len() { args[ai].clone() } else { "" }
+            if ai < args.len() { used_any = true }
+            ai += 1
+            let piece = ""
+            if conv == 's' {
+                piece = arg.clone()
+                if has_prec {
+                    let chars: Vec<str> = []
+                    for ch in arg.chars() { chars.push(std.text.from_scalar(ch)) }
+                    let t = ""
+                    for k in 0..std.num.min(prec, chars.len()) { t.push(chars[k].clone()) }
+                    piece = t
+                }
+                piece = pad(piece, width, left, false)
+            } else if conv == 'b' {
+                let (d, s) = decode_escapes(arg, true)
+                piece = pad(d, width, left, false)
+                if s {
+                    result.push(piece)
+                    stop = true
+                    break
+                }
+            } else if conv == 'q' {
+                piece = pad(shell_quote(arg), width, left, false)
+            } else if conv == 'c' {
+                let t = if arg.len() > 0 { std.text.from_scalar(std.text.scalar_at(arg, 0)) } else { "" }
+                piece = pad(t, width, left, false)
+            } else if conv == 'd' || conv == 'i' {
+                let v = printf_int(mut sh, arg)
+                let digits = "${if v < 0 { (0 - v).to_u64() } else { v.to_u64() }}"
+                if has_prec { while digits.len() < prec { digits = "0".concat(digits) } }
+                let sign = if v < 0 { "-" } else if plus { "+" } else if space { " " } else { "" }
+                piece = pad(sign.concat(digits), width, left, zero && !has_prec)
+            } else if conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X' {
+                let v = printf_int(mut sh, arg).to_u64()
+                let base: u64 = if conv == 'o' { 8 } else if conv == 'u' { 10 } else { 16 }
+                let digits = to_base(v, base, conv == 'X')
+                if has_prec { while digits.len() < prec { digits = "0".concat(digits) } }
+                if alt && v != 0 {
+                    if conv == 'x' { digits = "0x".concat(digits) }
+                    if conv == 'X' { digits = "0X".concat(digits) }
+                    if conv == 'o' { digits = "0".concat(digits) }
+                }
+                piece = pad(digits, width, left, zero && !has_prec)
+            } else if conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' {
+                let v = printf_float(mut sh, arg)
+                let p = if has_prec { prec } else { 6 }
+                let t = if conv == 'f' || conv == 'F' {
+                    fmt_fixed(v, p)
+                } else if conv == 'e' || conv == 'E' {
+                    fmt_exp(v, p, conv == 'E')
+                } else {
+                    let a = if v < 0.0 { 0.0 - v } else { v }
+                    let pg = if p == 0 { 1 } else { p }
+                    let s = if a != 0.0 && (a < 0.0001 || a >= pow10(pg)) {
+                        fmt_exp(v, pg - 1, conv == 'G')
+                    } else {
+                        let intdigits: u64 = if a >= 1.0 { "${a.to_u64()}".len() } else { 0 }
+                        let d = if pg > intdigits { pg - intdigits } else { 0 }
+                        let f = fmt_fixed(v, if a < 1.0 { pg } else { d })
+                        f
+                    }
+                    if !alt && s.contains(".") {
+                        let epos = s.find(if conv == 'G' { "E" } else { "e" }) ?? s.len()
+                        let mant = sub(s, 0, epos)
+                        let tail = sub(s, epos, s.len())
+                        while mant.ends_with("0") { mant = sub(mant, 0, mant.len() - 1) }
+                        if mant.ends_with(".") { mant = sub(mant, 0, mant.len() - 1) }
+                        s = mant.concat(tail)
+                    }
+                    s
+                }
+                if plus && v >= 0.0 { t = "+".concat(t) }
+                piece = pad(t, width, left, zero)
+            } else {
+                sh.error("printf: %${sub(fmt, i - 1, i)}: invalid directive")
+                status = 1
+                continue
+            }
+            result.push(piece)
+        }
+        if stop || !used_any || ai >= args.len() { break }
+    }
+    (result, status)
+}
+
+// ---------- directories ----------
+
+/// Logically normalise an absolute path ("." and ".." removed).
+pub fn normalize_path(p: str) -> str {
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            let _ = try parts.pop()
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    "/".concat(std.text.join(parts, "/"))
+}
+
+/// Change directory to `target` (already chosen), updating PWD/OLDPWD.
+pub fn change_dir(mut sh: Shell, target: str, physical: bool) -> i32 needs { Sys } {
+    let pwd = sh.get("PWD")
+    let logical = if target.starts_with("/") { normalize_path(target) } else { normalize_path(join_path_str(if pwd == "" { get_cwd() } else { pwd }, target)) }
+    let r = Sys.chdir(logical)
+    if r < 0 {
+        // the logical path may be wrong across symlinks: try as given
+        let r2 = Sys.chdir(target)
+        if r2 < 0 { return 0 - r }
+        logical = get_cwd()
+    }
+    if physical || sh.opt("chaselinks") { logical = get_cwd() }
+    let _ = sh.set("OLDPWD", pwd)
+    let _ = sh.set("PWD", logical)
+    sh.set_export("PWD", true)
+    sh.set_export("OLDPWD", true)
+    run_hook(mut sh, "chpwd")
+    0
+}
+
+/// Run hook function `name` and the functions listed in ${name}_functions.
+pub fn run_hook(mut sh: Shell, name: str) needs { Sys } {
+    let saved = sh.status
+    if sh.funcs.contains_str(name) {
+        let _ = call_function(mut sh, name, [name.clone()])
+    }
+    let list = sh.get_array(name.concat("_functions"))
+    for f in list {
+        if sh.funcs.contains_str(f) { let _ = call_function(mut sh, f, [f.clone()]) }
+    }
+    sh.status = saved
+}
+
+priv fn bi_cd(mut sh: Shell, name: str, args: Vec<str>) -> i32 needs { Sys } {
+    let physical = false
+    let quiet = false
+    let a = args.clone()
+    while a.len() > 0 && a[0].len() > 1 && a[0].starts_with("-") && a[0] != "-" && !std.text.is_ascii_digit(a[0].byte(1)) {
+        if a[0] == "--" {
+            a = a.slice(1, a.len())
+            break
+        }
+        if a[0].contains("P") { physical = true }
+        if a[0].contains("q") { quiet = true }
+        a = a.slice(1, a.len())
+    }
+    let target = ""
+    let print_dir = false
+    if a.len() == 0 {
+        target = sh.home()
+        if target == "" {
+            berr(mut sh, name, "HOME not set")
+            return 1
+        }
+    } else if a.len() == 2 {
+        let pwd = sh.get("PWD")
+        if !pwd.contains(a[0]) {
+            berr(mut sh, name, "string not in pwd: ${a[0]}")
+            return 1
+        }
+        let k = pwd.find(a[0]) ?? 0
+        target = sub(pwd, 0, k).concat(a[1]).concat(sub(pwd, k + a[0].len(), pwd.len()))
+        print_dir = true
+    } else if a.len() > 2 {
+        berr(mut sh, name, "too many arguments")
+        return 1
+    } else if a[0] == "-" {
+        target = sh.get("OLDPWD")
+        print_dir = true
+    } else if (a[0].starts_with("+") || a[0].starts_with("-")) && a[0].len() > 1 && std.text.is_ascii_digit(a[0].byte(1)) {
+        let n = std.num.parse_u64(sub(a[0], 1, a[0].len())) ?? 0
+        let stack: Vec<str> = [sh.get("PWD")]
+        for d in sh.dirstack { stack.push(d.clone()) }
+        let idx = if a[0].starts_with("+") { n } else { if n < stack.len() { stack.len() - 1 - n } else { stack.len() } }
+        if idx >= stack.len() {
+            berr(mut sh, name, "no such entry in dir stack")
+            return 1
+        }
+        target = stack[idx].clone()
+        print_dir = true
+    } else {
+        target = a[0].clone()
+        if !target.starts_with("/") && !target.starts_with("./") && !target.starts_with("../") && target != "." && target != ".." {
+            let cdpath = sh.get_array("cdpath")
+            if cdpath.len() == 0 && sh.get("CDPATH") != "" { cdpath = sh.get("CDPATH").split(":") }
+            for d in cdpath {
+                let cand = join_path_str(if d == "" { "." } else { d }, target)
+                if is_dir(cand) {
+                    target = cand
+                    print_dir = d != "" && d != "."
+                    break
+                }
+            }
+            if !is_dir(target) && sh.opt("cdablevars") && is_ident(target) {
+                let v = sh.get(target)
+                if v != "" && is_dir(v) { target = v }
+            }
+        }
+    }
+    let old = sh.get("PWD")
+    let r = change_dir(mut sh, target, physical)
+    if r != 0 {
+        berr(mut sh, name, "${strerror(r)}: ${if a.len() > 0 { a[0].clone() } else { target }}")
+        return 1
+    }
+    if sh.opt("autopushd") && old != "" && old != sh.get("PWD") {
+        insert_str(mut sh.dirstack, 0, old)
+        if sh.opt("pushdignoredups") { dedup_stack(mut sh) }
+    }
+    if print_dir && !quiet && sh.interactive { out("${tilde_pwd(sh)}\n") }
+    0
+}
+
+priv fn dedup_stack(mut sh: Shell) needs { Sys } {
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(sh.get("PWD"))
+    let keep: Vec<str> = []
+    for d in sh.dirstack {
+        if seen.insert(d.clone()) { keep.push(d.clone()) }
+    }
+    sh.dirstack = keep
+}
+
+priv fn bi_pwd(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.contains("-P") || sh.opt("chaselinks") {
+        out("${get_cwd()}\n")
+    } else {
+        let p = sh.get("PWD")
+        out("${if p == "" { get_cwd() } else { p }}\n")
+    }
+    0
+}
+
+priv fn print_dirs(sh: Shell) needs { Sys } {
+    let parts: Vec<str> = [tilde_pwd(sh)]
+    let home = sh.home()
+    for d in sh.dirstack {
+        if home != "" && (d == home || d.starts_with(home.concat("/"))) {
+            parts.push("~".concat(sub(d, home.len(), d.len())))
+        } else {
+            parts.push(d.clone())
+        }
+    }
+    out("${std.text.join(parts, " ")}\n")
+}
+
+priv fn bi_pushd(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let old = sh.get("PWD")
+    if args.len() == 0 {
+        if sh.dirstack.len() == 0 {
+            if sh.opt("pushdtohome") {
+                let r = change_dir(mut sh, sh.home(), false)
+                if r != 0 { return 1 }
+                insert_str(mut sh.dirstack, 0, old)
+                return 0
+            }
+            berr(mut sh, "pushd", "no other directory")
+            return 1
+        }
+        let top = sh.dirstack[0].clone()
+        let r = change_dir(mut sh, top, false)
+        if r != 0 {
+            berr(mut sh, "pushd", "${strerror(r)}: $top")
+            return 1
+        }
+        sh.dirstack[0] = old
+    } else {
+        let a = args[0].clone()
+        if (a.starts_with("+") || a.starts_with("-")) && a.len() > 1 {
+            // rotate the stack
+            let n = std.num.parse_u64(sub(a, 1, a.len())) ?? 0
+            let stack: Vec<str> = [old.clone()]
+            for d in sh.dirstack { stack.push(d.clone()) }
+            if n >= stack.len() {
+                berr(mut sh, "pushd", "no such entry in dir stack")
+                return 1
+            }
+            let idx = if a.starts_with("+") { n } else { stack.len() - 1 - n }
+            let rotated: Vec<str> = []
+            for k in 0..stack.len() { rotated.push(stack[(idx + k) % stack.len()].clone()) }
+            let r = change_dir(mut sh, rotated[0], false)
+            if r != 0 { return 1 }
+            sh.dirstack = rotated.slice(1, rotated.len())
+        } else {
+            let r = change_dir(mut sh, a, false)
+            if r != 0 {
+                berr(mut sh, "pushd", "${strerror(r)}: $a")
+                return 1
+            }
+            insert_str(mut sh.dirstack, 0, old)
+        }
+    }
+    if sh.opt("pushdignoredups") { dedup_stack(mut sh) }
+    if !sh.opt("pushdsilent") && sh.interactive { print_dirs(sh) }
+    0
+}
+
+priv fn bi_popd(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if sh.dirstack.len() == 0 {
+        berr(mut sh, "popd", "directory stack empty")
+        return 1
+    }
+    if args.len() > 0 && (args[0].starts_with("+") || args[0].starts_with("-")) {
+        let n = std.num.parse_u64(sub(args[0], 1, args[0].len())) ?? 0
+        let total = sh.dirstack.len() + 1
+        let idx = if args[0].starts_with("+") { n } else { total - 1 - n }
+        if idx == 0 {
+            let top = sh.dirstack[0].clone()
+            let _ = try sh.dirstack.remove(0)
+            let _ = change_dir(mut sh, top, false)
+        } else if idx < total {
+            let _ = try sh.dirstack.remove(idx - 1)
+        }
+    } else {
+        let top = sh.dirstack[0].clone()
+        let r = change_dir(mut sh, top, false)
+        if r != 0 {
+            berr(mut sh, "popd", "${strerror(r)}: $top")
+            return 1
+        }
+        let _ = try sh.dirstack.remove(0)
+    }
+    if !sh.opt("pushdsilent") && sh.interactive { print_dirs(sh) }
+    0
+}
+
+priv fn bi_dirs(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.contains("-c") {
+        sh.dirstack = []
+        return 0
+    }
+    if args.contains("-v") || args.contains("-p") {
+        let stack: Vec<str> = [tilde_pwd(sh)]
+        for d in sh.dirstack { stack.push(d.clone()) }
+        let text = ""
+        for k in 0..stack.len() {
+            if args.contains("-v") { text.push("$k\t${stack[k]}\n") } else { text.push("${stack[k]}\n") }
+        }
+        out(text)
+        return 0
+    }
+    print_dirs(sh)
+    0
+}
+
+// ---------- parameters and options ----------
+
+priv fn print_var(sh: Shell, name: str, v: Var, as_typeset: bool) needs { Sys } {
+    let val = match v.value {
+        .Scalar(s) => single_quote(s),
+        .Array(a) => {
+            let parts: Vec<str> = []
+            for x in a { parts.push(single_quote(x)) }
+            "( ${std.text.join(parts, " ")} )"
+        }
+        .Assoc(m) => {
+            let parts: Vec<str> = []
+            m.for_each { k, x => parts.push("[${single_quote(k)}]=${single_quote(x)}") }
+            "( ${std.text.join(parts, " ")} )"
+        }
+    }
+    if as_typeset {
+        let flags = ""
+        if v.value is .Array(_) { flags.push("a") }
+        if v.value is .Assoc(_) { flags.push("A") }
+        if v.integer { flags.push("i") }
+        if v.export { flags.push("x") }
+        if v.readonly { flags.push("r") }
+        if v.lower { flags.push("l") }
+        if v.upper { flags.push("u") }
+        let f = if flags == "" { "" } else { "-$flags " }
+        out("typeset $f$name=$val\n")
+    } else {
+        out("$name=$val\n")
+    }
+    let _ = sh
+}
+
+priv fn bi_typeset(mut sh: Shell, cmd: str, args: Vec<str>) -> i32 needs { Sys } {
+    let on = if cmd == "export" { "x" } else if cmd == "readonly" { "r" } else if cmd == "integer" { "i" } else if cmd == "float" { "F" } else { "" }
+    let off = ""
+    let global = cmd == "export"
+    let print = false
+    let funcs = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" {
+            i += 1
+            break
+        }
+        if a.len() < 2 || !(a.starts_with("-") || a.starts_with("+")) || a.contains("=") { break }
+        let plus = a.starts_with("+")
+        for k in 1..a.len() {
+            let c = a.byte(k)
+            if c == 'g' { global = !plus }
+            else if c == 'p' { print = true }
+            else if c == 'f' { funcs = true }
+            else if c >= 128 {
+                berr(mut sh, cmd, "bad option: $a")
+                return 1
+            }
+            else if plus { off.push_byte(c & 127) } else { on.push_byte(c & 127) }
+        }
+        i += 1
+    }
+    let names: Vec<str> = []
+    for k in i..args.len() { names.push(args[k].clone()) }
+    if funcs { return bi_functions(mut sh, names) }
+    if names.len() == 0 {
+        // list parameters with the requested attributes
+        for name in sh.var_names() {
+            if sh.find_var(name) is .Some(v) {
+                let want = (!on.contains("x") || v.export) && (!on.contains("r") || v.readonly) && (!on.contains("i") || v.integer) && (!on.contains("a") || v.value is .Array(_)) && (!on.contains("A") || v.value is .Assoc(_))
+                if want {
+                    if cmd == "export" && !print {
+                        out("$name=${single_quote(value_scalar(v.value))}\n")
+                    } else {
+                        print_var(sh, name, v, print)
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    let status: i32 = 0
+    let make_local = !global && sh.func_depth > 0
+    for item in names {
+        let eq = item.find("=") ?? std.u64.MAX
+        let name = if eq == std.u64.MAX { item.clone() } else { sub(item, 0, eq) }
+        let has_value = eq != std.u64.MAX
+        let value = if has_value { sub(item, eq + 1, item.len()) } else { "" }
+        if !is_ident(name) {
+            berr(mut sh, cmd, "not an identifier: $name")
+            status = 1
+            continue
+        }
+        if print && !has_value {
+            if sh.find_var(name) is .Some(v) { print_var(sh, name, v, true) }
+            continue
+        }
+        let existing = if make_local { if sh.has_local(name) { sh.find_var(name) } else { Option<Var>.None } } else { sh.find_var(name) }
+        if existing is .Some(ex) {
+            if ex.readonly && (has_value || on.contains("a") || on.contains("A")) {
+                berr(mut sh, cmd, "read-only variable: $name")
+                status = 1
+                continue
+            }
+        }
+        let v: Var = existing ?? Var { value: if on.contains("A") { .Assoc(Map.new()) } else if on.contains("a") { .Array([]) } else { .Scalar("") } }
+        if make_local && !sh.has_local(name) {
+            // a fresh local starts empty, keeping only the export flag
+            let was_export = if sh.find_var(name) is .Some(o) { o.export } else { false }
+            v = Var { value: if on.contains("A") { .Assoc(Map.new()) } else if on.contains("a") { .Array([]) } else { .Scalar("") }, export: was_export }
+        }
+        if on.contains("A") && !(v.value is .Assoc(_)) { v.value = .Assoc(Map.new()) }
+        if on.contains("a") && !(v.value is .Array(_)) { v.value = .Array([]) }
+        if on.contains("x") { v.export = true }
+        if off.contains("x") { v.export = false }
+        if on.contains("i") { v.integer = true }
+        if off.contains("i") { v.integer = false }
+        if on.contains("l") { v.lower = true; v.upper = false }
+        if on.contains("u") { v.upper = true; v.lower = false }
+        if off.contains("l") { v.lower = false }
+        if off.contains("u") { v.upper = false }
+        if has_value {
+            if value == "\u{1}" {
+                let items = sh.decl_arrays.shift_remove(name) ?? []
+                if v.value is .Assoc(_) {
+                    let m: Map<str, str> = Map.new()
+                    let k: u64 = 0
+                    while k + 1 < items.len() {
+                        m.insert(items[k].clone(), items[k + 1].clone())
+                        k += 2
+                    }
+                    v.value = .Assoc(m)
+                } else {
+                    v.value = .Array(items)
+                }
+            } else if v.integer {
+                v.value = .Scalar("${arith_eval(mut sh, value)}")
+            } else if on.contains("F") {
+                v.value = .Scalar(format_float(arith_num(mut sh, value).to_f64()))
+            } else if v.lower {
+                v.value = .Scalar(std.text.lower(value))
+            } else if v.upper {
+                v.value = .Scalar(std.text.upper(value))
+            } else {
+                v.value = .Scalar(value.clone())
+            }
+        } else if v.integer && v.value is .Scalar(s) {
+            if s == "" { v.value = .Scalar("0") }
+        }
+        if on.contains("r") { v.readonly = true }
+        if off.contains("r") { v.readonly = false }
+        if make_local {
+            sh.store_local(name, v)
+        } else if global && sh.locals.len() > 0 && !sh.globals.contains_str(name) && cmd == "export" && sh.find_var(name).is_some() {
+            sh.store_var(name, v)
+        } else if global {
+            if sh.find_var(name).is_some() { sh.store_var(name, v) } else { sh.globals.insert(name, v) }
+        } else {
+            sh.store_var(name, v)
+        }
+    }
+    status
+}
+
+priv fn bi_unset(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let funcs = false
+    let status: i32 = 0
+    for a in args {
+        if a == "-f" { funcs = true; continue }
+        if a == "-v" || a == "-m" { continue }
+        if funcs {
+            let _ = sh.funcs.shift_remove(a)
+            continue
+        }
+        // unset 'name[key]' removes one element
+        if a.contains("[") && a.ends_with("]") {
+            let br = a.find("[") ?? 0
+            let name = sub(a, 0, br)
+            let key = sub(a, br + 1, a.len() - 1)
+            match sh.get_value(name) {
+                .Some(.Assoc(m)) => {
+                    let _ = m.shift_remove(key)
+                    let _ = sh.set_assoc(name, m)
+                }
+                .Some(.Array(arr)) => {
+                    let i = arith_eval(mut sh, key)
+                    let k = if i < 0 { arr.len().to_i64() + i } else { i - 1 }
+                    if k >= 0 && k < arr.len().to_i64() { arr[k.to_u64()] = "" }
+                    let _ = sh.set_array(name, arr)
+                }
+                _ => {}
+            }
+            continue
+        }
+        if !sh.unset(a) { status = 1 }
+    }
+    status
+}
+
+priv fn bi_set(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.len() == 0 {
+        for name in sh.var_names() {
+            if sh.find_var(name) is .Some(v) { print_var(sh, name, v, false) }
+        }
+        return 0
+    }
+    let i: u64 = 0
+    let sort = false
+    let set_args = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" {
+            i += 1
+            set_args = true
+            break
+        }
+        if a == "-" {
+            i += 1
+            set_args = true
+            sh.set_opt("xtrace", false)
+            sh.set_opt("verbose", false)
+            break
+        }
+        if a.len() < 2 || !(a.starts_with("-") || a.starts_with("+")) { break }
+        let on = a.starts_with("-")
+        let k: u64 = 1
+        while k < a.len() {
+            let c = a.byte(k)
+            k += 1
+            if c == 'o' {
+                if i + 1 < args.len() {
+                    i += 1
+                    if !sh.set_opt(args[i], on) {
+                        berr(mut sh, "set", "no such option: ${args[i]}")
+                        return 1
+                    }
+                } else {
+                    for name in sh.option_names() {
+                        let v = sh.opt(name)
+                        if on {
+                            out("${pad_right(name, 22)}${if v { "on" } else { "off" }}\n")
+                        } else {
+                            out("set ${if v { "-o" } else { "+o" }} $name\n")
+                        }
+                    }
+                }
+            } else if c == 'A' {
+                if i + 1 < args.len() {
+                    let name = args[i + 1].clone()
+                    let items: Vec<str> = []
+                    for j in i + 2..args.len() { items.push(args[j].clone()) }
+                    let _ = sh.set_array(name, items)
+                    return 0
+                }
+                return 0
+            } else if c == 's' {
+                sort = true
+            } else {
+                let opt = opt_for_letter(c)
+                if opt == "" {
+                    berr(mut sh, "set", "bad option: -${std.text.from_scalar(c.to_u32())}")
+                    return 1
+                }
+                let _ = sh.set_opt(opt, on)
+            }
+        }
+        i += 1
+    }
+    if i < args.len() || set_args {
+        let items: Vec<str> = []
+        for j in i..args.len() { items.push(args[j].clone()) }
+        if sort { items.sort() }
+        sh.positional = items
+    }
+    0
+}
+
+priv fn bi_setopt(mut sh: Shell, args: Vec<str>, on: bool) -> i32 needs { Sys } {
+    if args.len() == 0 {
+        for name in sh.option_names() {
+            let v = sh.opt(name)
+            if v != option_default(name) {
+                if v == on { out("$name\n") } else { out("no$name\n") }
+            }
+        }
+        return 0
+    }
+    let status: i32 = 0
+    for a in args {
+        if a.starts_with("-") || a.starts_with("+") {
+            for k in 1..a.len() {
+                let opt = opt_for_letter(a.byte(k))
+                if opt != "" { let _ = sh.set_opt(opt, a.starts_with("-") == on) }
+            }
+            continue
+        }
+        if !sh.set_opt(a, on) {
+            berr(mut sh, if on { "setopt" } else { "unsetopt" }, "no such option: $a")
+            status = 1
+        }
+    }
+    status
+}
+
+priv fn bi_shift(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let n: i64 = if args.len() > 0 && !args[0].starts_with("-") { arith_eval(mut sh, args[0]) } else { 1 }
+    if args.len() > 1 || (args.len() == 1 && !std.text.is_ascii_digit(args[0].byte(0)) && sh.get_value(args[0]) is .Some(.Array(_))) {
+        // shift on a named array
+        let name = args[args.len() - 1].clone()
+        let arr = sh.get_array(name)
+        let k = if args.len() > 1 { (std.num.parse_u64(args[0]) ?? 1) } else { 1 }
+        if k > arr.len() {
+            berr(mut sh, "shift", "shift count must be <= ${arr.len()}")
+            return 1
+        }
+        let _ = sh.set_array(name, arr.slice(k, arr.len()))
+        return 0
+    }
+    if n < 0 || n.to_u64() > sh.positional.len() {
+        berr(mut sh, "shift", "shift count must be <= ${sh.positional.len()}")
+        return 1
+    }
+    sh.positional = sh.positional.slice(n.to_u64(), sh.positional.len())
+    0
+}
+
+priv fn bi_exit(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let code = if args.len() > 0 { arith_eval(mut sh, args[0]).to_i32() & 255 } else { sh.status }
+    if sh.interactive && !sh.in_child && sh.opt("checkjobs") {
+        let stopped = false
+        for j in sh.jobs {
+            if j.state == JobState.Stopped { stopped = true }
+        }
+        if stopped && !sh.exiting && sh.get("BARK_WARNED_JOBS") != "1" {
+            fd_write(2, "bark: you have suspended jobs.\n")
+            let _ = sh.set("BARK_WARNED_JOBS", "1")
+            return 1
+        }
+    }
+    sh.exiting = true
+    sh.exit_code = code
+    code
+}
+
+priv fn bi_return(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let code = if args.len() > 0 { arith_eval(mut sh, args[0]).to_i32() } else { sh.status }
+    if sh.func_depth == 0 && sh.source_depth == 0 {
+        if !sh.interactive {
+            sh.exiting = true
+            sh.exit_code = code
+            return code
+        }
+        berr(mut sh, "return", "not in a function")
+        return 1
+    }
+    sh.status = code
+    sh.retflag = true
+    code
+}
+
+priv fn bi_break(mut sh: Shell, name: str, args: Vec<str>) -> i32 needs { Sys } {
+    if sh.loop_depth == 0 {
+        berr(mut sh, name, "not in while, until, select, or repeat loop")
+        return 1
+    }
+    let n = if args.len() > 0 { arith_eval(mut sh, args[0]) } else { 1 }
+    if n <= 0 {
+        berr(mut sh, name, "argument is not positive: $n")
+        return 1
+    }
+    sh.breaks = std.num.min(n.to_u64(), sh.loop_depth)
+    sh.contflag = name == "continue"
+    0
+}
+
+priv fn bi_source(mut sh: Shell, name: str, args: Vec<str>) -> i32 needs { Sys } {
+    if args.len() == 0 {
+        berr(mut sh, name, "not enough arguments")
+        return 1
+    }
+    let file = args[0].clone()
+    let path = file.clone()
+    if !file.contains("/") && !(name == "source" && exists(file)) {
+        let found = false
+        for dir in sh.get("PATH").split(":") {
+            let cand = join_path_str(if dir == "" { "." } else { dir }, file)
+            if stat_path(cand, true) is .Some(s) {
+                if s.is_reg() {
+                    path = cand
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found && exists(file) { path = file.clone() }
+    }
+    let rest: Vec<str> = []
+    for k in 1..args.len() { rest.push(args[k].clone()) }
+    source_file(mut sh, path, rest)
+}
+
+// ---------- aliases ----------
+
+priv fn bi_alias(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let as_cmd = false
+    let items: Vec<str> = []
+    for a in args {
+        if a == "-L" { as_cmd = true; continue }
+        if a == "-g" || a == "-r" || a == "-s" || a == "+g" || a == "--" { continue }
+        items.push(a.clone())
+    }
+    if items.len() == 0 {
+        let names: Vec<str> = []
+        for k in sh.aliases.keys_view() { names.push(k.clone()) }
+        names.sort()
+        let text = ""
+        for n in names {
+            let v = sh.aliases.get_cloned_str(n) ?? ""
+            if as_cmd { text.push("alias ") }
+            text.push("$n=${single_quote(v)}\n")
+        }
+        out(text)
+        return 0
+    }
+    let status: i32 = 0
+    for it in items {
+        let eq = it.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX {
+            if sh.aliases.get_cloned_str(it) is .Some(v) {
+                out("${if as_cmd { "alias " } else { "" }}$it=${single_quote(v)}\n")
+            } else {
+                status = 1
+            }
+            continue
+        }
+        sh.aliases.insert(sub(it, 0, eq), sub(it, eq + 1, it.len()))
+    }
+    status
+}
+
+priv fn bi_unalias(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let status: i32 = 0
+    for a in args {
+        if a == "-a" {
+            sh.aliases = Map.new()
+            continue
+        }
+        if a.starts_with("-") { continue }
+        if sh.aliases.shift_remove(a).is_none() {
+            berr(mut sh, "unalias", "no such hash table element: $a")
+            status = 1
+        }
+    }
+    status
+}
+
+// ---------- read ----------
+
+priv fn bi_read(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let raw = false
+    let array = false
+    let silent = false
+    let nchars: i64 = -1
+    let query = false
+    let delim: u8 = '\n'
+    let fd: i32 = 0
+    let timeout: i32 = -1
+    let echo = false
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" {
+            i += 1
+            break
+        }
+        if a.len() < 2 || !a.starts_with("-") { break }
+        let k: u64 = 1
+        while k < a.len() {
+            let c = a.byte(k)
+            k += 1
+            if c == 'r' { raw = true }
+            else if c == 'A' || c == 'a' { array = true }
+            else if c == 's' { silent = true }
+            else if c == 'q' { query = true }
+            else if c == 'E' || c == 'e' { echo = true }
+            else if c == 'k' || c == 'n' {
+                let rest = sub(a, k, a.len())
+                if rest.len() > 0 && std.text.is_ascii_digit(rest.byte(0)) {
+                    nchars = std.num.parse_i64(rest) ?? 1
+                    k = a.len()
+                } else if c == 'k' && i + 1 < args.len() && std.text.is_ascii_digit(args[i + 1].byte(0)) {
+                    i += 1
+                    nchars = std.num.parse_i64(args[i]) ?? 1
+                } else if c == 'k' {
+                    nchars = 1
+                } else if i + 1 < args.len() {
+                    i += 1
+                    nchars = std.num.parse_i64(args[i]) ?? 1
+                }
+            }
+            else if c == 'd' {
+                let rest = sub(a, k, a.len())
+                let d = if rest.len() > 0 { rest } else if i + 1 < args.len() { i += 1; args[i].clone() } else { "" }
+                delim = if d.len() > 0 { d.byte(0) } else { 0 }
+                k = a.len()
+            }
+            else if c == 'u' {
+                let rest = sub(a, k, a.len())
+                let d = if rest.len() > 0 { rest } else if i + 1 < args.len() { i += 1; args[i].clone() } else { "0" }
+                fd = (std.num.parse_i64(d) ?? 0).to_i32()
+                k = a.len()
+            }
+            else if c == 't' {
+                let rest = sub(a, k, a.len())
+                let d = if rest.len() > 0 { rest } else if i + 1 < args.len() && std.text.is_ascii_digit(args[i + 1].byte(0)) { i += 1; args[i].clone() } else { "0" }
+                let secs = std.num.parse_f64(d) ?? 0.0
+                timeout = (secs * 1000.0).to_i32()
+                k = a.len()
+            }
+        }
+        i += 1
+    }
+    for k in i..args.len() { names.push(args[k].clone()) }
+    // zsh: read 'name?prompt'
+    if names.len() > 0 && names[0].contains("?") {
+        let q = names[0].find("?") ?? 0
+        let prompt = sub(names[0], q + 1, names[0].len())
+        names[0] = sub(names[0], 0, q)
+        if Sys.isatty(fd) == 1 { fd_write(2, prompt) }
+    }
+    if names.len() == 0 || names[0] == "" { names = [if query { "REPLY" } else { "REPLY" }] }
+    if query { nchars = 1 }
+    let tty = Sys.isatty(fd) == 1
+    let raw_tty = tty && nchars > 0
+    if raw_tty { let _ = Sys.raw_mode(1) }
+    if silent && tty { let _ = Sys.echo_mode(0) }
+    let buf = std.bytes.Bytes.new()
+    let got_delim = false
+    let b = std.Vec.zeroed_u8(1)
+    let count: i64 = 0
+    let timed_out = false
+    while true {
+        if nchars >= 0 && count >= nchars {
+            got_delim = true
+            break
+        }
+        let r = Sys.read_byte_timeout(fd, mut b, timeout)
+        if r == -60 || r == -110 {
+            timed_out = true
+            break
+        }
+        if r <= 0 { break }
+        let c = b[0]
+        if nchars < 0 && c == delim {
+            got_delim = true
+            break
+        }
+        if !raw && c == '\\' && nchars < 0 {
+            let r2 = Sys.read_byte_timeout(fd, mut b, timeout)
+            if r2 <= 0 { break }
+            if b[0] == '\n' { continue }
+            buf.push_byte('\\')
+            buf.push_byte(b[0])
+            count += 1
+            continue
+        }
+        buf.push_byte(c)
+        if c < 128 || c >= 192 { count += 1 }
+    }
+    if raw_tty { let _ = Sys.raw_mode(0) }
+    if silent && tty {
+        let _ = Sys.echo_mode(1)
+        fd_write(2, "\n")
+    }
+    let line = bytes_to_str(buf.view_of())
+    if echo { out(line.concat("\n")) }
+    if query {
+        let yes = line == "y" || line == "Y"
+        let _ = sh.set(names[0], if yes { "y" } else { "n" })
+        if tty { fd_write(2, "\n") }
+        return if yes { 0 } else { 1 }
+    }
+    if nchars >= 0 {
+        let _ = sh.set(names[0], line)
+        return if timed_out || buf.len() == 0 { 1 } else { 0 }
+    }
+    let ifs = if sh.is_set("IFS") { sh.get("IFS") } else { " \t\n" }
+    if array {
+        let fields: Vec<str> = []
+        for f in ifs_split(line, ifs) { fields.push(if raw { f.clone() } else { unquote_backslashes(f) }) }
+        let _ = sh.set_array(names[0], fields)
+    } else if names.len() == 1 {
+        // a single variable gets the whole line, minus leading and
+        // trailing IFS white space
+        let t = trim_ifs_ws(line, ifs)
+        let _ = sh.set(names[0], if raw { t } else { unquote_backslashes(t) })
+    } else {
+        let rest = trim_ifs_ws(line, ifs)
+        for k in 0..names.len() {
+            if k + 1 == names.len() {
+                let _ = sh.set(names[k], if raw { rest.clone() } else { unquote_backslashes(rest) })
+                break
+            }
+            let (word, after) = take_ifs_field(rest, ifs)
+            let _ = sh.set(names[k], if raw { word } else { unquote_backslashes(word) })
+            rest = after
+        }
+    }
+    if timed_out { return 1 }
+    if got_delim { 0 } else { 1 }
+}
+
+priv fn unquote_backslashes(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    unescape(s)
+}
+
+priv fn is_ifs_ws(c: u8, ifs: str) -> bool {
+    (c == ' ' || c == '\t' || c == '\n') && ifs.contains(std.text.from_scalar(c.to_u32()))
+}
+
+priv fn trim_ifs_ws(s: str, ifs: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_ifs_ws(s.byte(a), ifs) { a += 1 }
+    while b > a && is_ifs_ws(s.byte(b - 1), ifs) { b -= 1 }
+    sub(s, a, b)
+}
+
+/// The first IFS field of `s` and what follows it (leading white space of
+/// the rest removed).
+priv fn take_ifs_field(s: str, ifs: str) -> (str, str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c < 128 && ifs.contains(std.text.from_scalar(c.to_u32())) { break }
+        i += 1
+    }
+    let word = sub(s, 0, std.num.min(i, s.len()))
+    let j = i
+    if j < s.len() && !is_ifs_ws(s.byte(j), ifs) { j += 1 }
+    while j < s.len() && is_ifs_ws(s.byte(j), ifs) { j += 1 }
+    if j < s.len() && !is_ifs_ws(s.byte(j), ifs) && j > i && s.byte(j) < 128 && ifs.contains(std.text.from_scalar(s.byte(j).to_u32())) {
+        j += 1
+    }
+    (word, sub(s, std.num.min(j, s.len()), s.len()))
+}
+
+// ---------- whence / type / which ----------
+
+/// A function's definition, as `functions` and `which` print it.
+pub fn function_text(name: str, f: Func) -> str {
+    let body = f.text.trim()
+    if body.starts_with("{") && body.ends_with("}") {
+        let inner = sub(body, 1, body.len() - 1).trim()
+        let lines: Vec<str> = []
+        for l in inner.split("\n") {
+            let t = l.trim()
+            if t != "" { lines.push("\t".concat(t)) }
+        }
+        return "$name () {\n${std.text.join(lines, "\n")}\n}"
+    }
+    "$name () {\n\t$body\n}"
+}
+
+priv fn bi_whence(mut sh: Shell, cmd: str, args: Vec<str>, preset: str) -> i32 needs { Sys } {
+    let flags = preset.clone()
+    let names: Vec<str> = []
+    for a in args {
+        if a.starts_with("-") && a.len() > 1 && names.len() == 0 {
+            flags.push(sub(a, 1, a.len()))
+        } else {
+            names.push(a.clone())
+        }
+    }
+    let verbose = flags.contains("v")
+    let csh = flags.contains("c")
+    let all = flags.contains("a")
+    let path_only = flags.contains("p")
+    let word = flags.contains("w")
+    let status: i32 = 0
+    for name in names {
+        let found = false
+        if !path_only {
+            if sh.aliases.get_cloned_str(name) is .Some(v) {
+                found = true
+                if word { out("$name: alias\n") }
+                else if verbose { out("$name is an alias for $v\n") }
+                else if csh { out("$name: aliased to $v\n") }
+                else { out("$v\n") }
+                if !all { continue }
+            }
+            if is_reserved(name) {
+                found = true
+                if word { out("$name: reserved\n") }
+                else if verbose { out("$name is a reserved word\n") }
+                else if csh { out("$name: shell reserved word\n") }
+                else { out("$name\n") }
+                if !all { continue }
+            }
+            if sh.funcs.get_cloned_str(name) is .Some(f) {
+                found = true
+                if word { out("$name: function\n") }
+                else if verbose { out("$name is a shell function\n") }
+                else if csh { out("${function_text(name, f)}\n") }
+                else { out("$name\n") }
+                if !all { continue }
+            }
+            if is_builtin(name) {
+                found = true
+                if word { out("$name: builtin\n") }
+                else if verbose { out("$name is a shell builtin\n") }
+                else if csh { out("$name: shell built-in command\n") }
+                else { out("$name\n") }
+                if !all { continue }
+            }
+        }
+        if all {
+            for dir in sh.get("PATH").split(":") {
+                let cand = join_path_str(if dir == "" { "." } else { dir }, name)
+                if is_executable_file(cand) {
+                    found = true
+                    if word { out("$name: command\n") }
+                    else if verbose { out("$name is $cand\n") }
+                    else { out("$cand\n") }
+                }
+            }
+        } else if find_in_path(sh, name) is .Some(p) {
+            found = true
+            if word { out("$name: command\n") }
+            else if verbose { out("$name is $p\n") }
+            else { out("$p\n") }
+        }
+        if !found {
+            status = 1
+            if word { out("$name: none\n") }
+            else if verbose || csh { out("$name not found\n") }
+        }
+    }
+    let _ = cmd
+    status
+}
+
+priv fn bi_command(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.len() > 0 && (args[0] == "-v" || args[0] == "-V") {
+        let rest = args.slice(1, args.len())
+        return bi_whence(mut sh, "command", rest, if args[0] == "-v" { "" } else { "v" })
+    }
+    if args.len() > 0 && args[0] == "-p" {
+        return bi_command(mut sh, args.slice(1, args.len()))
+    }
+    if args.len() == 0 { return 0 }
+    // `command name args`: skip functions
+    let words: Vec<str> = ["command"]
+    for x in args { words.push(shell_quote(x)) }
+    exec_simple(mut sh, [], words, [], sh.lineno)
+}
+
+
+// ---------- history ----------
+
+priv fn bi_history(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let a = args.clone()
+    if a.contains("-c") {
+        sh.history = []
+        return 0
+    }
+    let numbers = !a.contains("-n")
+    a.retain { x => !x.starts_with("-") }
+    let n = sh.history.len()
+    let first: u64 = if n > 16 { n - 16 } else { 0 }
+    let last: u64 = n
+    if a.len() > 0 {
+        let v = std.num.parse_i64(a[0]) ?? 0
+        if v < 0 {
+            let back = (0 - v).to_u64()
+            first = if back < n { n - back } else { 0 }
+        } else if v > 0 {
+            let idx = v.to_u64()
+            first = if idx >= sh.hist_base { idx - sh.hist_base } else { 0 }
+        }
+    }
+    if a.len() > 1 {
+        let v = std.num.parse_i64(a[1]) ?? 0
+        if v > 0 {
+            let idx = v.to_u64()
+            last = std.num.min(if idx >= sh.hist_base { idx - sh.hist_base + 1 } else { 0 }, n)
+        }
+    }
+    let text = ""
+    for k in first..last {
+        if numbers {
+            let num = "${sh.hist_base + k}"
+            text.push(std.text.repeat(" ", if num.len() < 5 { 5 - num.len() } else { 0 }))
+            text.push(num)
+            text.push("  ")
+        }
+        text.push(sh.history[k].replace("\n", "\n       "))
+        text.push("\n")
+    }
+    out(text)
+    0
+}
+
+priv fn bi_fc(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.contains("-l") {
+        let rest: Vec<str> = []
+        for a in args { if a != "-l" { rest.push(a.clone()) } }
+        return bi_history(mut sh, rest)
+    }
+    if args.len() >= 2 && args[0] == "-e" && args[1] == "-" {
+        return bi_r(mut sh, args.slice(2, args.len()))
+    }
+    if args.contains("-p") || args.contains("-P") || args.contains("-R") || args.contains("-W") || args.contains("-A") { return 0 }
+    // edit the last command in $FCEDIT/$EDITOR, then run it
+    if sh.history.len() < 1 { return 1 }
+    let last = sh.history[sh.history.len() - 1].clone()
+    let editor = if sh.get("FCEDIT") != "" { sh.get("FCEDIT") } else if sh.get("EDITOR") != "" { sh.get("EDITOR") } else { "vi" }
+    let buf = std.Vec.zeroed_u8(4096)
+    let fd = Sys.mkstemp(mut buf)
+    if fd < 0 { return 1 }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    let path = bytes_to_str(buf.view_of()[0..n])
+    let _ = Sys.write(fd, last.concat("\n"))
+    let _ = Sys.close(fd)
+    let st = run_string(mut sh, "$editor ${shell_quote(path)}", "fc")
+    if st != 0 {
+        let _ = Sys.unlink(path)
+        return st
+    }
+    let text = if read_file(path) is .Ok(t) { t } else { "" }
+    let _ = Sys.unlink(path)
+    if text.trim() == "" { return 0 }
+    out(text)
+    sh.add_history(text.trim())
+    run_string(mut sh, text, "fc")
+}
+
+/// `r [old=new] [prefix]`: re-run a history entry.
+priv fn bi_r(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let subs: Vec<str> = []
+    let prefix = ""
+    for a in args {
+        if a.contains("=") { subs.push(a.clone()) } else { prefix = a.clone() }
+    }
+    let n = sh.history.len()
+    // the `r` itself is the newest entry when interactive
+    let k = if n > 0 && sh.interactive { n - 1 } else { n }
+    let cmd = ""
+    let found = false
+    while k > 0 {
+        k -= 1
+        let h = sh.history[k].clone()
+        if prefix == "" || h.starts_with(prefix) || (parse_u64_opt(prefix) is .Some(num) && num == sh.hist_base + k) {
+            cmd = h
+            found = true
+            break
+        }
+    }
+    if !found {
+        berr(mut sh, "r", "event not found: $prefix")
+        return 1
+    }
+    for s in subs {
+        let eq = s.find("=") ?? 0
+        cmd = cmd.replace(sub(s, 0, eq), sub(s, eq + 1, s.len()))
+    }
+    fd_write(2, cmd.concat("\n"))
+    if sh.interactive && sh.history.len() > 0 {
+        let last = sh.history.len() - 1
+        sh.history[last] = cmd.clone()
+    }
+    run_string(mut sh, cmd, "r")
+}
+
+// ---------- jobs ----------
+
+priv fn bi_jobs(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    sh.notify_jobs(false)
+    let long = args.contains("-l")
+    let pids = args.contains("-p")
+    let text = ""
+    for j in sh.jobs {
+        if pids {
+            text.push("${j.pgid}\n")
+        } else {
+            text.push(sh.job_line(j, long))
+            text.push("\n")
+        }
+    }
+    out(text)
+    0
+}
+
+priv fn bi_fgbg(mut sh: Shell, name: str, args: Vec<str>) -> i32 needs { Sys } {
+    if !sh.job_control {
+        berr(mut sh, name, "no job control in this shell.")
+        return 1
+    }
+    let spec = if args.len() > 0 { args[0].clone() } else { "%%" }
+    let id = if sh.find_job(spec) is .Some(x) { x } else {
+        berr(mut sh, name, if args.len() == 0 { "no current job" } else { "no such job: $spec" })
+        return 1
+    }
+    sh.resume_job(id, name == "fg")
+}
+
+priv fn bi_wait(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.len() == 0 {
+        let st: i32 = 0
+        while sh.jobs.len() > 0 {
+            let id = sh.jobs[0].id
+            st = sh.wait_job(id)
+        }
+        return st
+    }
+    let st: i32 = 0
+    for a in args {
+        if a.starts_with("%") {
+            if sh.find_job(a) is .Some(id) { st = sh.wait_job(id) } else {
+                berr(mut sh, "wait", "no such job: $a")
+                st = 127
+            }
+            continue
+        }
+        let pid = (std.num.parse_i64(a) ?? 0).to_i32()
+        let job_id: u64 = 0
+        for j in sh.jobs {
+            if j.pids.contains(pid) { job_id = j.id }
+        }
+        if job_id > 0 {
+            st = sh.wait_job(job_id)
+        } else {
+            let r = wait_pid(pid, 0)
+            st = if r.pid <= 0 { 127 } else if r.kind == WaitKind.Signaled { 128 + r.code } else { r.code }
+        }
+    }
+    st
+}
+
+priv fn bi_kill(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.len() == 0 {
+        berr(mut sh, "kill", "not enough arguments")
+        return 1
+    }
+    let sig = SIGTERM
+    let i: u64 = 0
+    if args[0] == "-l" || args[0] == "-L" {
+        if args.len() > 1 {
+            for k in 1..args.len() {
+                let n = std.num.parse_i64(args[k]) ?? -1
+                if n >= 0 {
+                    let v = if n > 128 { n - 128 } else { n }
+                    out("${signal_name(v.to_i32())}\n")
+                } else {
+                    out("${signal_number(args[k])}\n")
+                }
+            }
+            return 0
+        }
+        let names: Vec<str> = []
+        for k in 1..33 {
+            let nm = signal_name(k.to_i32())
+            if nm != "$k" { names.push(nm) }
+        }
+        out("${std.text.join(names, " ")}\n")
+        return 0
+    }
+    if args[0] == "-s" || args[0] == "-n" {
+        if args.len() < 2 { return 1 }
+        sig = signal_number(args[1])
+        i = 2
+    } else if args[0].starts_with("-") && args[0].len() > 1 {
+        sig = signal_number(sub(args[0], 1, args[0].len()))
+        i = 1
+    }
+    if sig < 0 {
+        berr(mut sh, "kill", "unknown signal: ${args[0]}")
+        return 1
+    }
+    let status: i32 = 0
+    for k in i..args.len() {
+        let t = args[k].clone()
+        if t.starts_with("%") {
+            if sh.find_job(t) is .Some(id) {
+                if sh.job_index(id) is .Some(ix) {
+                    let j = sh.jobs[ix].clone()
+                    let r = if j.pgid > 0 { Sys.kill(0 - j.pgid, sig) } else { Sys.kill(j.pids[0], sig) }
+                    if r < 0 {
+                        berr(mut sh, "kill", "kill $t failed: ${strerror(0 - r)}")
+                        status = 1
+                    }
+                    if sig == sig_cont() { sh.jobs[ix].state = JobState.Running }
+                }
+            } else {
+                berr(mut sh, "kill", "no such job: $t")
+                status = 1
+            }
+            continue
+        }
+        let pid = parse_i64_opt(t)
+        if pid is .Some(p) {
+            let r = Sys.kill(p.to_i32(), sig)
+            if r < 0 {
+                berr(mut sh, "kill", "kill $t failed: ${strerror(0 - r)}")
+                status = 1
+            }
+        } else {
+            berr(mut sh, "kill", "illegal pid: $t")
+            status = 1
+        }
+    }
+    status
+}
+
+priv fn bi_disown(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let specs: Vec<str> = if args.len() == 0 { ["%%"] } else { args.clone() }
+    for s in specs {
+        if sh.find_job(s) is .Some(id) {
+            sh.remove_job(id)
+        } else {
+            berr(mut sh, "disown", "no such job: $s")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn perm_str(bits: i32) -> str {
+    let p = ""
+    if (bits & 4) == 0 { p.push("r") }
+    if (bits & 2) == 0 { p.push("w") }
+    if (bits & 1) == 0 { p.push("x") }
+    p
+}
+
+priv fn bi_umask(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let symbolic = args.contains("-S")
+    let rest: Vec<str> = []
+    for a in args { if a != "-S" { rest.push(a.clone()) } }
+    if rest.len() == 0 {
+        let m = Sys.umask(18)
+        let _ = Sys.umask(m)
+        if symbolic {
+            out("u=${perm_str((m >> 6) & 7)},g=${perm_str((m >> 3) & 7)},o=${perm_str(m & 7)}\n")
+        } else {
+            let s = to_base(m.to_u64(), 8, false)
+            while s.len() < 3 { s = "0".concat(s) }
+            out("$s\n")
+        }
+        return 0
+    }
+    let v: u64 = 0
+    for k in 0..rest[0].len() {
+        let c = rest[0].byte(k)
+        if c < '0' || c > '7' {
+            berr(mut sh, "umask", "bad umask: ${rest[0]}")
+            return 1
+        }
+        v = v * 8 + (c - '0').to_u64()
+    }
+    let _ = Sys.umask(v.to_i32())
+    0
+}
+
+priv fn bi_hash(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.contains("-r") {
+        sh.cmd_hash = Map.new()
+        return 0
+    }
+    let named = args.contains("-d")
+    let items: Vec<str> = []
+    for a in args { if !a.starts_with("-") { items.push(a.clone()) } }
+    if items.len() == 0 {
+        let text = ""
+        if named {
+            for n in sh.var_names() {
+                if n.starts_with("BARK_NAMED_DIR_") { text.push("${sub(n, 15, n.len())}=${sh.get(n)}\n") }
+            }
+        } else {
+            sh.cmd_hash.for_each { k, v => text.push("$k=$v\n") }
+        }
+        out(text)
+        return 0
+    }
+    for it in items {
+        let eq = it.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX {
+            if !named {
+                if find_in_path(sh, it) is .Some(p) { sh.cmd_hash.insert(it.clone(), p) } else {
+                    berr(mut sh, "hash", "no such command: $it")
+                    return 1
+                }
+            }
+            continue
+        }
+        let name = sub(it, 0, eq)
+        let val = sub(it, eq + 1, it.len())
+        if named { let _ = sh.set("BARK_NAMED_DIR_$name", val) } else { sh.cmd_hash.insert(name, val) }
+    }
+    0
+}
+
+priv fn bi_functions(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let names: Vec<str> = []
+    for a in args { if !a.starts_with("-") && !a.starts_with("+") { names.push(a.clone()) } }
+    if names.len() == 0 {
+        for k in sh.funcs.keys_view() { names.push(k.clone()) }
+        names.sort()
+    }
+    let status: i32 = 0
+    let text = ""
+    for n in names {
+        if sh.funcs.get_cloned_str(n) is .Some(f) {
+            text.push(function_text(n, f))
+            text.push("\n")
+        } else {
+            status = 1
+        }
+    }
+    out(text)
+    status
+}
+
+priv fn bi_autoload(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    let dirs = sh.get_array("fpath")
+    if dirs.len() == 0 && sh.get("FPATH") != "" { dirs = sh.get("FPATH").split(":") }
+    let now = args.contains("+X")
+    for a in args {
+        if a.starts_with("-") || a.starts_with("+") { continue }
+        let name = if a.contains("/") { sub(a, (a.rfind("/") ?? 0) + 1, a.len()) } else { a.clone() }
+        if !now {
+            // define a stub that loads the real definition on first use;
+            // bark's own stand-ins (compinit, ...) stay builtins
+            if is_builtin(name) || sh.funcs.contains_str(name) { continue }
+            let stub = "builtin autoload +X ${shell_quote(a)} && $name \"$$@\""
+            let body = parse_all(stub, sh.aliases) catch { ParseError { .. } => { continue } }
+            sh.funcs.insert(name, Func { body, text: "{\n\t# undefined\n\tbuiltin autoload -X\n}" })
+            continue
+        }
+        let path = if a.contains("/") { a.clone() } else { "" }
+        if path == "" {
+            for d in dirs {
+                let cand = join_path_str(d, name)
+                if stat_path(cand, true) is .Some(s) {
+                    if s.is_reg() {
+                        path = cand
+                        break
+                    }
+                }
+            }
+        }
+        if path == "" {
+            sh.error("$name: function definition file not found")
+            let _ = sh.funcs.shift_remove(name)
+            return 1
+        }
+        let _ = sh.funcs.shift_remove(name)
+        let text = if read_file(path) is .Ok(t) { t } else { "" }
+        let body = parse_all(text, sh.aliases) catch {
+            ParseError { msg, .. } => {
+                sh.error("$name: $msg")
+                continue
+            }
+        }
+        // a file that just defines `name` keeps that definition
+        let defines_self = text.contains("$name()") || text.contains("$name ()") || text.contains("function $name")
+        if defines_self {
+            let _ = exec_list(mut sh, body)
+        } else {
+            sh.funcs.insert(name, Func { body, text: "{\n$text\n}" })
+        }
+    }
+    0
+}
+
+priv fn bi_trap(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.len() == 0 || (args.len() == 1 && args[0] == "-p") {
+        let text = ""
+        sh.traps.for_each { k, v => text.push("trap -- ${single_quote(v)} $k\n") }
+        out(text)
+        return 0
+    }
+    let action = args[0].clone()
+    let sigs = args.slice(1, args.len())
+    if sigs.len() == 0 {
+        // `trap SIG`: reset
+        sigs = [action.clone()]
+        action = "-"
+    }
+    for s in sigs {
+        let up = std.text.upper(s)
+        let name = if up.starts_with("SIG") { sub(up, 3, up.len()) } else { up }
+        if name == "0" { name = "EXIT" }
+        if name == "ERR" { name = "ZERR" }
+        let num = if name == "EXIT" || name == "ZERR" || name == "DEBUG" { 0 } else { signal_number(name) }
+        if num < 0 {
+            berr(mut sh, "trap", "undefined signal: $s")
+            return 1
+        }
+        let canonical = if num > 0 { signal_name(num) } else { name }
+        if action == "-" {
+            let _ = sh.traps.shift_remove(canonical)
+            if num > 0 {
+                let interactive_int = sh.interactive && num == SIGINT
+                if !interactive_int { let _ = Sys.trap_signal(num, 0) } else { Sys.init_signals(1) }
+            }
+        } else {
+            sh.traps.insert(canonical, action.clone())
+            if num > 0 { let _ = Sys.trap_signal(num, if action == "" { 1 } else { 2 }) }
+        }
+    }
+    0
+}
+
+priv fn bi_getopts(mut sh: Shell, args: Vec<str>) -> i32 needs { Sys } {
+    if args.len() < 2 {
+        berr(mut sh, "getopts", "not enough arguments")
+        return 1
+    }
+    let spec = args[0].clone()
+    let var = args[1].clone()
+    let params = if args.len() > 2 { args.slice(2, args.len()) } else { sh.positional.clone() }
+    let silent = spec.starts_with(":")
+    let optind = std.num.parse_u64(sh.get("OPTIND")) ?? 1
+    if optind == 0 { optind = 1 }
+    if optind == 1 && sh.getopts_pos == 0 { sh.getopts_pos = 1 }
+    let idx = optind - 1
+    if idx >= params.len() {
+        let _ = sh.set(var, "?")
+        return 1
+    }
+    let cur = params[idx].clone()
+    if sh.getopts_pos <= 1 {
+        if cur == "--" {
+            let _ = sh.set("OPTIND", "${optind + 1}")
+            let _ = sh.set(var, "?")
+            sh.getopts_pos = 1
+            return 1
+        }
+        if !cur.starts_with("-") && !cur.starts_with("+") || cur.len() < 2 {
+            let _ = sh.set(var, "?")
+            return 1
+        }
+        sh.getopts_pos = 1
+    }
+    let c = cur.byte(sh.getopts_pos)
+    let cs = std.text.from_scalar(c.to_u32())
+    sh.getopts_pos += 1
+    let at_end = sh.getopts_pos >= cur.len()
+    let k = spec.find(cs) ?? std.u64.MAX
+    if k == std.u64.MAX || c == ':' {
+        if silent {
+            let _ = sh.set("OPTARG", cs)
+        } else {
+            sh.error("bad option: -$cs")
+            let _ = sh.unset("OPTARG")
+        }
+        let _ = sh.set(var, "?")
+        if at_end {
+            sh.getopts_pos = 1
+            let _ = sh.set("OPTIND", "${optind + 1}")
+        }
+        return 0
+    }
+    let takes_arg = k + 1 < spec.len() && spec.byte(k + 1) == ':'
+    if takes_arg {
+        if !at_end {
+            let _ = sh.set("OPTARG", sub(cur, sh.getopts_pos, cur.len()))
+            let _ = sh.set("OPTIND", "${optind + 1}")
+        } else if idx + 1 < params.len() {
+            let _ = sh.set("OPTARG", params[idx + 1].clone())
+            let _ = sh.set("OPTIND", "${optind + 2}")
+        } else {
+            if silent {
+                let _ = sh.set(var, ":")
+                let _ = sh.set("OPTARG", cs)
+            } else {
+                sh.error("argument expected after -$cs option")
+                let _ = sh.set(var, "?")
+            }
+            sh.getopts_pos = 1
+            let _ = sh.set("OPTIND", "${optind + 1}")
+            return 0
+        }
+        sh.getopts_pos = 1
+        let _ = sh.set(var, cs)
+        return 0
+    }
+    if at_end {
+        sh.getopts_pos = 1
+        let _ = sh.set("OPTIND", "${optind + 1}")
+    }
+    let _ = sh.unset("OPTARG")
+    let _ = sh.set(var, cs)
+    0
+}

@@ -1,0 +1,319 @@
+// jobs.blood — job control, after zsh's Src/jobs.c and Src/signals.c.
+//
+// Each foreground pipeline gets its own process group and the terminal
+// while it runs; a stopped (^Z) pipeline joins the job table, as do
+// background jobs.  Finished background jobs are reported before the next
+// prompt.
+namespace bark
+
+/// Signal names in number order for this platform (index = number).
+priv fn signal_names() -> Vec<str> {
+    if std.os.target() is .Linux {
+        return ["ZERR", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS"]
+    }
+    ["ZERR", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM", "URG", "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2"]
+}
+
+pub fn signal_name(n: i32) -> str {
+    let names = signal_names()
+    if n >= 0 && n.to_u64() < names.len() { names[n.to_u64()].clone() } else { "$n" }
+}
+
+/// The number of signal `name` ("INT", "SIGINT", "2").  -1 if unknown.
+pub fn signal_number(name: str) -> i32 {
+    if parse_i64_opt(name) is .Some(n) { return n.to_i32() }
+    let up = std.text.upper(name)
+    let n = if up.starts_with("SIG") { sub(up, 3, up.len()) } else { up }
+    if n == "EXIT" { return 0 }
+    if n == "ERR" { return 0 }
+    let names = signal_names()
+    for i in 1..names.len() {
+        if names[i] == n { return i.to_i32() }
+    }
+    -1
+}
+
+/// zsh's description of a death by signal.
+pub fn signal_message(sig: i32) -> str {
+    let n = signal_name(sig)
+    match n {
+        "HUP" => "hangup",
+        "INT" => "interrupt",
+        "QUIT" => "quit",
+        "ILL" => "illegal hardware instruction",
+        "TRAP" => "trace trap",
+        "ABRT" => "abort",
+        "BUS" => "bus error",
+        "FPE" => "floating point exception",
+        "KILL" => "killed",
+        "SEGV" => "segmentation fault",
+        "SYS" => "invalid system call",
+        "PIPE" => "broken pipe",
+        "ALRM" => "alarm",
+        "TERM" => "terminated",
+        "USR1" => "user-defined signal 1",
+        "USR2" => "user-defined signal 2",
+        "XCPU" => "cpu limit exceeded",
+        "XFSZ" => "file size limit exceeded",
+        "STOP" | "TSTP" => "suspended",
+        "TTIN" => "suspended (tty input)",
+        "TTOU" => "suspended (tty output)",
+        _ => "signal $sig",
+    }
+}
+
+/// Add a job; returns its number.
+pub fn Shell.add_job(mut sh: Shell, pgid: i32, pids: Vec<i32>, text: str, state: JobState) -> u64 {
+    let id: u64 = 1
+    while true {
+        let used = false
+        for j in sh.jobs {
+            if j.id == id { used = true }
+        }
+        if !used { break }
+        id += 1
+    }
+    let n = pids.len()
+    sh.jobs.push(Job {
+        id, pgid, pids: pids.clone(), alive: Vec.filled(n, true), statuses: Vec.filled(n, 0), text: text.clone(),
+        state, status: 0, notified: false, disowned: false,
+    })
+    sh.prev_job = sh.cur_job
+    sh.cur_job = id
+    id
+}
+
+pub fn Shell.job_index(sh: Shell, id: u64) -> Option<u64> {
+    for i in 0..sh.jobs.len() {
+        if sh.jobs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Shell.remove_job(mut sh: Shell, id: u64) {
+    if sh.job_index(id) is .Some(i) {
+        let _ = try sh.jobs.remove(i)
+    }
+    if sh.cur_job == id {
+        sh.cur_job = sh.prev_job
+        sh.prev_job = 0
+    }
+    if sh.prev_job == id { sh.prev_job = 0 }
+    if sh.job_index(sh.cur_job).is_none() {
+        sh.cur_job = if sh.jobs.len() > 0 { sh.jobs[sh.jobs.len() - 1].id } else { 0 }
+    }
+}
+
+/// Wait for a foreground job.  A stopped job goes (back) into the job
+/// table.  Returns the job's status.
+pub fn Shell.wait_fg(mut sh: Shell, move job: Job) -> i32 needs { Sys } {
+    if sh.job_control && job.pgid > 0 {
+        let _ = Sys.tcsetpgrp(sh.tty_fd, job.pgid)
+    }
+    let stopped = false
+    let stop_sig: i32 = 0
+    let interrupted = false
+    for k in 0..job.pids.len() {
+        if !job.alive[k] { continue }
+        let r = wait_pid(job.pids[k], 2)
+        if r.pid <= 0 {
+            job.alive[k] = false
+            continue
+        }
+        match r.kind {
+            .Exited => {
+                job.statuses[k] = r.code
+                job.alive[k] = false
+            }
+            .Signaled => {
+                job.statuses[k] = 128 + r.code
+                job.alive[k] = false
+                if r.code == SIGINT { interrupted = true }
+                else if r.code != sig_pipe() && k + 1 == job.pids.len() {
+                    fd_write(2, "bark: ${signal_message(r.code)}  ${job.text}\n")
+                }
+            }
+            .Stopped => {
+                stopped = true
+                stop_sig = r.code
+                break
+            }
+            .Continued => {}
+        }
+    }
+    if sh.job_control {
+        let _ = Sys.tcsetpgrp(sh.tty_fd, sh.shell_pgid)
+    }
+    if interrupted && sh.interactive { fd_write(2, "\n") }
+    if stopped {
+        job.state = JobState.Stopped
+        let text = job.text.clone()
+        let id = if job.id > 0 {
+            let jid = job.id
+            if sh.job_index(jid) is .Some(i) { sh.jobs[i] = job } else { sh.jobs.push(job) }
+            sh.prev_job = if sh.cur_job != jid { sh.cur_job } else { sh.prev_job }
+            sh.cur_job = jid
+            jid
+        } else {
+            let pg = job.pgid
+            let id = sh.add_job(pg, job.pids.clone(), text, JobState.Stopped)
+            if sh.job_index(id) is .Some(i) {
+                sh.jobs[i].alive = job.alive.clone()
+                sh.jobs[i].statuses = job.statuses.clone()
+            }
+            id
+        }
+        fd_write(2, "\nbark: suspended  $text\n")
+        let _ = id
+        return 128 + stop_sig
+    }
+    if job.id > 0 { sh.remove_job(job.id) }
+    let n = job.statuses.len()
+    let st = if n > 0 { job.statuses[n - 1] } else { 0 }
+    if sh.opt("pipefail") {
+        for s in job.statuses {
+            if s != 0 { st = s }
+        }
+    }
+    sh.pipestatus = job.statuses.clone()
+    st
+}
+
+/// Reap finished background processes without blocking and report
+/// finished jobs (before a prompt, or when `notify` is set).
+pub fn Shell.notify_jobs(mut sh: Shell, report: bool) needs { Sys } {
+    let i: u64 = 0
+    while i < sh.jobs.len() {
+        let changed = false
+        for k in 0..sh.jobs[i].pids.len() {
+            if !sh.jobs[i].alive[k] { continue }
+            let r = wait_pid(sh.jobs[i].pids[k], 1 | 2 | 4)
+            if r.pid == 0 { continue }
+            if r.pid < 0 {
+                sh.jobs[i].alive[k] = false
+                changed = true
+                continue
+            }
+            match r.kind {
+                .Exited => {
+                    sh.jobs[i].statuses[k] = r.code
+                    sh.jobs[i].alive[k] = false
+                }
+                .Signaled => {
+                    sh.jobs[i].statuses[k] = 128 + r.code
+                    sh.jobs[i].alive[k] = false
+                }
+                .Stopped => sh.jobs[i].state = JobState.Stopped,
+                .Continued => sh.jobs[i].state = JobState.Running,
+            }
+            changed = true
+        }
+        let all_done = true
+        for a in sh.jobs[i].alive {
+            if a { all_done = false }
+        }
+        if all_done {
+            let j = sh.jobs[i].clone()
+            let n = j.statuses.len()
+            let st = if n > 0 { j.statuses[n - 1] } else { 0 }
+            if report && sh.interactive && !j.disowned {
+                let what = if st == 0 { "done" } else if st > 128 { signal_message(st - 128) } else { "exit $st" }
+                fd_write(2, "[${j.id}]  ${job_mark(sh, j.id)} ${pad_right(what, 10)} ${j.text}\n")
+            }
+            sh.remove_job(j.id)
+            continue
+        }
+        let _ = changed
+        i += 1
+    }
+}
+
+pub fn pad_right(s: str, w: u64) -> str {
+    let out = s.clone()
+    while out.char_count() < w { out.push(" ") }
+    out
+}
+
+/// "+" for the current job, "-" for the previous one.
+pub fn job_mark(sh: Shell, id: u64) -> str {
+    if id == sh.cur_job { "+" } else if id == sh.prev_job { "-" } else { " " }
+}
+
+/// Resolve a job spec (%1, %%, %+, %-, %name, %?text).
+pub fn Shell.find_job(sh: Shell, spec: str) -> Option<u64> {
+    let s = if spec.starts_with("%") { sub(spec, 1, spec.len()) } else { spec.clone() }
+    if s == "" || s == "%" || s == "+" {
+        if sh.cur_job > 0 { return .Some(sh.cur_job) }
+        return .None
+    }
+    if s == "-" {
+        if sh.prev_job > 0 { return .Some(sh.prev_job) }
+        return .None
+    }
+    if parse_u64_opt(s) is .Some(n) {
+        if sh.job_index(n).is_some() { return .Some(n) }
+        return .None
+    }
+    let any = s.starts_with("?")
+    let needle = if any { sub(s, 1, s.len()) } else { s }
+    let i = sh.jobs.len()
+    while i > 0 {
+        i -= 1
+        let t = sh.jobs[i].text.clone()
+        if (any && t.contains(needle)) || (!any && t.starts_with(needle)) { return .Some(sh.jobs[i].id) }
+    }
+    .None
+}
+
+/// Continue job `id` in the foreground (fg) or background (bg).
+pub fn Shell.resume_job(mut sh: Shell, id: u64, foreground: bool) -> i32 needs { Sys } {
+    let i = if sh.job_index(id) is .Some(x) { x } else { return 1 }
+    let job = sh.jobs[i].clone()
+    let text = job.text.clone()
+    if foreground {
+        fd_write(2, "[${job.id}]  - continued  $text\n")
+    } else {
+        fd_write(2, "[${job.id}]  ${job_mark(sh, id)} continued  $text\n")
+    }
+    if job.pgid > 0 {
+        let _ = Sys.kill(0 - job.pgid, sig_cont())
+    } else {
+        for p in job.pids { let _ = Sys.kill(p, sig_cont()) }
+    }
+    sh.jobs[i].state = JobState.Running
+    if !foreground { return 0 }
+    sh.prev_job = if sh.cur_job != id { sh.cur_job } else { sh.prev_job }
+    sh.cur_job = id
+    let j = sh.jobs[i].clone()
+    sh.wait_fg(j)
+}
+
+/// Wait for background job `id` to finish (the `wait` builtin).
+pub fn Shell.wait_job(mut sh: Shell, id: u64) -> i32 needs { Sys } {
+    let i = if sh.job_index(id) is .Some(x) { x } else { return 127 }
+    let job = sh.jobs[i].clone()
+    let st: i32 = 0
+    for k in 0..job.pids.len() {
+        if !job.alive[k] {
+            st = job.statuses[k]
+            continue
+        }
+        let r = wait_pid(job.pids[k], 0)
+        if r.pid > 0 {
+            st = if r.kind == WaitKind.Signaled { 128 + r.code } else { r.code }
+        }
+    }
+    sh.remove_job(id)
+    st
+}
+
+/// The `jobs` listing for one job.
+pub fn Shell.job_line(sh: Shell, j: Job, long: bool) -> str {
+    let state = match j.state {
+        .Running => "running",
+        .Stopped => "suspended",
+        .Done => "done",
+    }
+    let pid_part = if long { " ${if j.pids.len() > 0 { j.pids[0] } else { 0 }}" } else { "" }
+    "[${j.id}]  ${job_mark(sh, j.id)}$pid_part ${pad_right(state, 10)} ${j.text}"
+}

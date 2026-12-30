@@ -1,0 +1,10 @@
+Package {
+    name: "bark"
+    version: "0.1.0"
+    entry: "bark.main"
+    ffi: Ffi {
+        symbols: ["bark_*"]
+        common: Link { c_sources: ["native/bark_sys.c"] }
+    }
+    deps: [Dep { name: "regex", source: .Blood }]
+}
