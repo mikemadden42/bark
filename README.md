@@ -2,9 +2,15 @@
 
 [![CI](https://github.com/mikemadden42/bark/actions/workflows/ci.yml/badge.svg)](https://github.com/mikemadden42/bark/actions/workflows/ci.yml)
 
-A Z shell port written in Blood 0.0.28, named after
-the American blood ark (*Lunarca ovalis*), a small saltwater clam of the
-Atlantic coast of the Americas.
+bark is a zsh-compatible command shell for Linux and macOS, written in
+[Blood](https://github.com/anomalyco/blood) 0.0.28. You can use it as an
+interactive login shell, with line editing, history, completion and job
+control, or to run zsh scripts. All of the shell is Blood code except one
+small C file of POSIX system calls, so it also serves as a large worked
+example of a Blood program.
+
+The name comes from the American blood ark (*Lunarca ovalis*), a small
+saltwater clam of the Atlantic coast of the Americas.
 
 bark is modelled on the zsh sources (`Src/` in
 [zsh-users/zsh](https://github.com/zsh-users/zsh)); each module names the zsh
