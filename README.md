@@ -3,7 +3,7 @@
 [![CI](https://github.com/mikemadden42/bark/actions/workflows/ci.yml/badge.svg)](https://github.com/mikemadden42/bark/actions/workflows/ci.yml)
 
 bark is a zsh-compatible command shell for Linux and macOS, written in
-[Blood](https://github.com/anomalyco/blood) 0.0.28. You can use it as an
+[Blood](https://github.com/anomalyco/blood) 0.0.30. You can use it as an
 interactive login shell, with line editing, history, completion and job
 control, or to run zsh scripts. All of the shell is Blood code except one
 small C file of POSIX system calls, so it also serves as a large worked
